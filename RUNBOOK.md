@@ -4,7 +4,7 @@
 
 **Audience:** assumes general technical competence, no prior context on this specific project. Where more depth exists elsewhere, this doc points to it rather than repeating it — `PO-Update-Automation-Architecture.md` is the full design rationale; this doc is the "how do I actually run/fix/hand this off" companion.
 
-**Last updated:** 2026-11-18: §2, §3 item 1, §5 and §11 brought up to date. Other sections carry their own dates. Migrations run 0001-0018, and 0018 is head.
+**Last updated:** 2026-11-30: §11 Phase 4 decision 2 amended for the hosted app. 2026-11-18: §2, §3 item 1, §5 and §11 brought up to date. Other sections carry their own dates. Migrations run 0001-0018, and 0018 is head.
 
 ---
 
@@ -1809,6 +1809,12 @@ Decided, not proposed. **Built 2026-11-02: decision 2 (writes while she waits, o
 - **Supersedes** the architecture doc's "confirms success/failure back to Paula -- email or Teams" and the build plan's Phase 3 "confirmation notification on success/failure". Success and failure are now shown on screen at the moment of approval (decision 2); email carries only the waiting-changes digest.
 
 **2. Writes happen while she waits.** Approve pushes to NetSuite synchronously and shows a per-line result -- **written, refused, or failed** -- before the page returns. Writes are not queued for a later run.
+- **AMENDED 2026-11-30 (Kiko), for the hosted app.** She still sees each line's outcome before she leaves, but it reaches her by polling, not in the Approve response. Approve returns immediately with a result page, and the write proceeds. The page polls a short status endpoint until the outcome is known, so no single connection lasts more than a second or two.
+  - **Why.** On Flex, Azure's front end cut HTTP responses at 240 s, observed four times. Separately, two 60-second responses never reached the client at all, with no explanation established. All eleven invocations measured ran to completion anyway. So the risk is a response that does not arrive, not a write that runs too long. A deadline inside the write would not have fixed that (`PO-Update-Automation-Deployment-Plan.md` §6.2).
+  - **Unchanged:** writes start at once and are not queued for a later run; one batch PATCH per PO; the reasoning below; decision 3's result page. If the write is handed to a queue-triggered function to keep it running after Approve answers, that function starts within seconds. It is a mechanism, not a later run.
+  - **New requirements it brings** (Deployment Plan §6.2): a durable "write in progress" marker that suppresses "send again" while a write runs, and a per-PO claim or message-derived idempotency keys so that two writes for one PO never run at once. Today a fresh key is minted for every PATCH request, so a derived key has to be per request, not per run. The marker is written in the same transaction as the verdicts. A background write that raises must also still reach the reviewer, and a lost Approve response must lead back to the result page, not to a second approval.
+  - **It confirms the write path's safety design; it does not change it.** The idempotency key, the re-read before writing, `write_attempts` and ALREADY_PRESENT exist because a write can land while the caller never learns of it. That is now observed behaviour on this platform, not a precaution.
+  - **Not built.** The local review app still writes inside the Approve request. The sentence above describes it until the hosted change lands.
 - **Why:** one approver and low volume, so there is nothing to queue; and the re-read-before-write guard (the write path re-reads each line and refuses one that has closed since processing; CLAUDE.md gotchas) only helps if she is there to be told what it refused.
 - **One batch PATCH per PO, not one request per line** (Kiko, 2026-11-02, from the measurements below). About 7 s per PATCH regardless of line count and about 2 s per full PO read, so about **11 s for a PO of any size** (read, PATCH, read). Written line by line it would be about 9 s a line, **about 6 minutes for a 40-line PO**.
 - **The sequence:**

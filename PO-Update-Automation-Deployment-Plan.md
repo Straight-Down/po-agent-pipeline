@@ -1,6 +1,6 @@
 # PO Update Automation — Deployment Plan (hosting)
 
-**Status:** PLAN ONLY (2026-11-18; spike results added 2026-11-30). Nothing here is built or provisioned. The one exception is the throwaway §9 step 1 spike app, `func-po-agent-spike`. Its SQL probe is finished, and the test database password was removed from its settings on 2026-11-30. It is kept for two open spike questions: Easy Auth on Flex, and a timer beside the HTTP app. Delete it once those are answered. It covers moving the PO Agent from hand-started commands on Kiko's laptop to an Azure Function App. Read `RUNBOOK.md` §2 (what is built), §11 ("Not started: production cutover") and §12 (the cutover checklist) first: this plan serves them, and does not replace them.
+**Status:** PLAN ONLY (2026-11-18; spike results, the measured HTTP limit and the long-Approve decision added 2026-11-30). Nothing here is built or provisioned. The one exception is the throwaway §9 step 1 spike app, `func-po-agent-spike`. Its SQL probe is finished, and the test database password was removed from its settings on 2026-11-30. Its HTTP-limit measurement is finished too (§6.2). It is kept for the open spike questions in §9 step 1: Easy Auth on Flex, a timer beside the HTTP app, and temporary storage. Delete it once those are answered. It covers moving the PO Agent from hand-started commands on Kiko's laptop to an Azure Function App. Read `RUNBOOK.md` §2 (what is built), §11 ("Not started: production cutover") and §12 (the cutover checklist) first: this plan serves them, and does not replace them.
 
 **Target shape (given):** one Azure Function App on the **Flex Consumption** plan, hosting:
 - the **poller**, plus the extraction that follows it, on a **timer trigger**;
@@ -203,7 +203,7 @@ The library code (`poller.poll_once`, `extract_pending.extract_pending`, `ingest
 | `NS_PRIVATE_KEY_PATH` | `NetSuiteConfig` | **Replaced** by `NS_PRIVATE_KEY_PEM`, a Key Vault reference | One key per account. Code change in §2.3. |
 | `NS_PRIVATE_KEY_PASSPHRASE` | `NetSuiteConfig` | Key Vault reference, only if the key is encrypted | Not set in `.env` today. |
 | `NS_JWT_ALGORITHM` | `NetSuiteConfig` | App setting | Defaults to PS256. |
-| `NS_HTTP_TIMEOUT` | `NetSuiteConfig` | App setting `60`, or left unset | Defaults to 60 s. §6 is computed on 60. Do not lower it to fit the HTTP limit; that is what the write deadline is for. |
+| `NS_HTTP_TIMEOUT` | `NetSuiteConfig` | App setting `60`, or left unset | Defaults to 60 s. §6 is computed on 60. Do not lower it to fit the HTTP limit: under the 2026-11-30 decision no browser connection is held open while NetSuite is called (§6.2). |
 | `ANTHROPIC_API_KEY` | `claude_extractor` (via `~/.po-agent/.env`) | Key Vault reference | |
 | `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_CONFIG_DIR` | `claude_extractor.credentials_available` | Not set | Alternatives to the API key. Unused here. |
 | `PO_AGENT_DB_URL` | `review_app/__main__`, `migrations/env.py` | **Key Vault reference** | `mssql+pyodbc://` to `sqldb-po-agent` as the production contained user, password included (§2.5). That is why it is a secret. It is deliberately unset in `.env` today (RUNBOOK §12 item 3), and this is where §12 item 3 is discharged. |
@@ -377,19 +377,53 @@ For the hosted rehearsal against Sandbox 2 (§9), the approver list is Kiko, set
 - **`PO_AGENT_EXTRACT_LIMIT` keeps each run short.** Start at 3 messages per run. The next hourly run continues.
 - **CHECK, in the hosted rehearsal:** one unresolved 2026 Q&A thread reports a Flex timer stopped after 3-4 minutes despite a longer `functionTimeout`. Watch for it. The design tolerates it, but the run would make little progress.
 
-**The HTTP limit: 230 seconds, whatever `functionTimeout` says.**
-- An HTTP-triggered function that has not responded within 230 s loses the connection at the load balancer.
-- Approve is synchronous by decision (RUNBOOK §11, Phase 4 decision 2), so an Approve that meets four or more stalls exceeds it.
-- **What happens if it does:**
-  - the browser gets an error page;
-  - the invocation keeps running and finishes the write, because `functionTimeout` is an hour;
-  - `write_attempts` records each line;
-  - the result page is rebuilt from those records on the next load.
-- **Nothing is lost, but the screen lies by omission.** A reviewer seeing an error may approve again; the fingerprint check refuses that, with a confusing message.
-- **DECISION (Kiko), two options:**
-  - **(A) A write deadline inside `write_po_batch`** (recommended). After about 180 s it sends no new request. Every line not yet confirmed is recorded with the outcomes that already exist: approved but not sent, or "check the line in NetSuite before trying again". The response returns before 230 s, and "send again" is already the way forward. It keeps decision 2 and adds no new state.
-  - **(B) Asynchronous writes:** Approve records the verdicts and queues the write, and the result page polls. This reverses decision 2 and is more to build.
-- Either way, keep the existing progress messages at 20 s and 75 s, and add one before the deadline. They are client-side script in `review_app/templates/base.html`, so the new message is a template change, not a `write_path` one.
+**The HTTP limit: measured at 240 seconds on Flex (2026-11-30), whatever `functionTimeout` says.**
+- Microsoft documents 230 s for an HTTP-triggered function that has not responded: the connection is cut at the front end. **Plan on the documented 230 s.** The measurement below shows the cut is real on this platform, and where it fell on this app.
+- **How it was measured.** A sleep endpoint on `func-po-agent-spike` (`GET /api/sleep?seconds=N&tag=T`) sleeps for N seconds and then answers. It writes each invocation's record to the app's storage account (container `spike-sleep`) when it starts and again when it finishes. So whether the server side completed is known even when the response never arrives. It was run in two separate batches: the first from a Claude session's tools, the second from Kiko's terminal with `curl`.
+- **Results:**
+
+  | Requested sleep | Runs | What reached the client |
+  |---|---|---|
+  | 60 s | 2, one per batch | **Nothing at all, both times.** Unexplained, see below |
+  | 200 s | 2, one per batch | Returned normally at about 202 s, both times |
+  | 230 s | 1, second batch only | Returned normally, at 232 s |
+  | 240 s | 2, one per batch | **504 from Azure's front end at about 240 s**, both times |
+  | 300 s | 2, one per batch | **504 from Azure's front end at about 240 s**, both times |
+
+  - **Eleven invocations in all:** the nine above, plus a 2-second and a 5-second check, one before each batch.
+  - **The 240-second cut was observed four times:** 240 s and 300 s, in each of the two batches.
+  - **All eleven invocations completed server-side**, according to their finish records. That includes the four that were cut and the two whose responses never reached the client. The cut ends the connection, not the function.
+  - **The records are committed:** [`measurements/2026-11-30-flex-http-limit.json`](measurements/2026-11-30-flex-http-limit.json). It holds every record exported from the container, with each run's batch and client outcome. Invocation and instance ids are GUID-shaped, so they are replaced by letters that keep which runs shared an instance; the file says so.
+  - **Where the records come from.** The client outcomes are as Kiko reported them. The second batch's 200 s return is not separately reported, so it is derived: the next request began 202.6 s after the 200 s run started. The first account of the first batch described its 300 s run as returning "nothing at all", and it is counted here among the four 240 s cuts. That run was last in its batch, so the records cannot settle which it was.
+- **The two lost 60-second responses are unexplained.** One was lost in each batch, on different instance ids. They cannot be the front-end limit, because 200 s and 230 s came back. Because the loss recurred from Kiko's terminal, it is not explained by the first batch's client either. No explanation has been established. **What it means for design: a response can be lost far inside the limit,** so a request is not made safe by being short. An 11-second Approve (§6.1) could lose its response too.
+  - **One clue from the records, an inference: neither loss failed fast.** After each lost 60-second call, the next request began 400.0 s later in the first batch and 600.4 s later in the second. These are gaps between server start records, not measured client times. They cannot tell a client that waited from one that gave up or was interrupted.
+    - The second batch ran as one loop, with curl's limit at 700 s. A 600 s gap fits neither that limit nor a refusal.
+    - The first batch's exactly 400.0 s looks like that client's own timeout. No client exit code or error is on record here. The second batch's loop printed curl's exit code to the terminal, so it can be added if it was kept.
+
+**The long-Approve decision: DECIDED 2026-11-30 (Kiko).** It supersedes the two options that were listed here: (A) a write deadline inside `write_po_batch`, and (B) asynchronous writes queued for a later run.
+- **Neither option addressed the problem.** The problem is not that the write takes too long. It is that the response does not arrive. A deadline still holds one connection open for up to three minutes, and the lost 60-second responses show a connection can fail well inside that.
+- **The decision:** Approve returns immediately with a result page, and the write proceeds. The page polls a short status endpoint until the outcome is known. Each poll is short enough to survive. **The reviewer's experience is unchanged:** she approves, watches the result arrive, and sees each line's outcome before she leaves. No single connection has to last more than a second or two.
+- **What stays as it is (RUNBOOK §11, Phase 4 decisions 2 and 3):**
+  - approval per PO;
+  - the write starts at once, not on a later run;
+  - one batch PATCH per PO, with a re-read before it and after it;
+  - the result page is rebuilt from `write_attempts` and the audit log, with "send again" and every existing outcome;
+  - no new line state.
+- **This confirms the write path's safety design; it does not change it.** The idempotency key, the re-read before writing, `write_attempts` and ALREADY_PRESENT all exist because a write can land while the caller never learns of it. The spike observed that shape directly: eleven invocations ran to the end, and for six of them the caller got a 504 or nothing. **That is now observed behaviour on this platform, not a precaution.** What the spike does not show is that a *second* run is safe: the safety design was built for one writer, and running the write apart from the request adds the cases below.
+- **What building it needs** (§9 step 2):
+  - **A status endpoint.** It is read-only, rebuilt from the same records as `/po/{id}/result`, answers in a second or two, and sits behind the same sign-in as every other route (§4).
+  - **Polling in the result page.** It keeps the existing progress messages at 20 s and 75 s, now driven by the polls (`review_app/templates/base.html`). A lost poll costs nothing, because the next poll asks again.
+  - **A durable "write in progress" marker.** Today a line with no `write_attempts` row reads "Approved, but not sent to NetSuite yet" (`review_app/data.py`). Once the write runs apart from the request, a write that is queued or mid-flight has no attempt row either. "In progress" and "never started" would then look the same. Approve must record that a write was started, **in the same transaction as the verdicts**, before it answers: for example an audit event, which needs no new line state, or a column. If they are written separately, a crash between the two leaves an approved PO with no marker, and "send again" is offered for a write that may be running. The status endpoint reads that marker, and **"send again" is suppressed while a write is in flight**. Otherwise a reviewer who clicks it starts the double write described below.
+  - **A bound on polling.** If no outcome arrives within a set time, the page stops polling and shows what the records say. A write that never started, or that started and never finished, is shown as such in plain words. Only then is "send again" offered. The page never polls forever.
+  - **A background write that raises must still reach the reviewer.** Today `review_app/app.py` turns a raised `write_po_batch` into the "NetSuite may not have been updated" page. A write that runs apart from the request has no browser to show that page to. So the failure has to be recorded where the status endpoint and the result page read it, and logged at ERROR for the §9 alerts. Otherwise it is a silent failure. The unrecorded-writes banner covers only a failure to record an attempt, not this.
+  - **A lost Approve response.** The Approve POST can lose its response like any other request. The page must recover without a second approval. For example, the POST records the verdicts and the write marker, then redirects to the result page, and a repeated Approve on a PO whose write is already started leads to that same result page. It must not lead to the fingerprint refusal, whose message would confuse here.
+  - **OPEN, to settle when building: how the write keeps running after Approve has answered.** As generally documented for Functions, an invocation ends when the function returns its response. The host is not known to wait for work left running after that, so a scale-in or recycle could stop it mid-write. **CHECK** this against Microsoft Learn before building (§10, CHECK item 12). The likely shape is a second, tracked invocation in the same app: for example, Approve enqueues the PO and a queue-triggered function runs `write_po_batch`. That starts within seconds, so it is a mechanism, not a queue "for a later run", and it does not reopen the decision. The spike does not settle this. Its eleven completions show that an invocation runs to its end when its response is lost, not that work left running after a response is sent survives.
+  - **Two writes for one PO must never run at once. This is a design item, not only a test item.**
+    - **A second run AFTER a write landed is covered:** its re-read finds the line moved off `current_quantity` and refuses it.
+    - **Two runs at the SAME time are not covered.** A queue redelivering a message whose first invocation is still running, or a "send again" during a write, gives two runs. Both can pass the re-read before either PATCH lands, and both then send.
+    - **The idempotency key does not help:** `write_po_batch` mints a fresh key for every PATCH request, inside its drop-and-resend loop (`write_path.py`). So a redelivered run sends new keys.
+    - **So the build needs one of these:** a per-PO claim taken in the database before the write, so a second run stops at it; or keys derived from the queued message, so NetSuite sees the same keys on a redelivery; or both. A derived key has to be **per request, not per run**, for example the message id plus the request's index. A resend after a 400 carries a different body, and one key reused with a different body is a conflict, not a replay. Verify the chosen one in tests.
+  - **The import rule moves on purpose.** `test_review_app_never_imports_netsuite_client` pins the review app's one call to `write_po_batch`. If the write runs in a function in `function_app.py`, the review app stops calling it. Change the test's permitted set deliberately, as the CLAUDE.md gotcha requires, and never delete the test.
 
 ---
 
@@ -496,7 +530,8 @@ For the hosted rehearsal against Sandbox 2 (§9), the approver list is Kiko, set
    - ODBC Driver 18 is present and connects to `sqldb-po-agent-test` as a contained database user (the test runner), with the connection string in app settings. **Confirmed 2026-11-30** (§2.6);
    - Easy Auth works on Flex in this tenant, and the principal header arrives. *Not yet tested;*
    - `AsgiFunctionApp` takes a timer trigger beside the ASGI app. *Not yet tested;*
-   - temporary storage is writable, and how large it is. *Not yet tested.*
+   - temporary storage is writable, and how large it is. *Not yet tested;*
+   - where Flex cuts a long HTTP request. **Measured 2026-11-30: at 240 s, by Azure's front end, observed four times over two batches** (one reclassified; caveat in §6.2). All eleven invocations completed server-side. Two 60-second responses never reached the client, with no explanation established. This led to the long-Approve decision (§6.2).
 
    Delete the spike afterwards.
 
@@ -505,6 +540,8 @@ For the hosted rehearsal against Sandbox 2 (§9), the approver list is Kiko, set
    - **A Flex app's hostname is not `<app name>.azurewebsites.net`.** The spike's was `func-po-agent-spike-<random suffix>.westus2-01.azurewebsites.net`, and `az functionapp show --query defaultHostName` returned nothing for it. Read the hostname from the deploy output or the portal's Overview page. The Easy Auth redirect URI in the IT request (§10 request item 1) has to use this real hostname, so it cannot be filled in until the real app exists.
    - **The first health check after deploy timed out** at 100 s, and the retry found the host running. The cause was not established; a cold start is likely. It may recur on the real app's first deploy.
    - **Setting a secret app setting from a script:** `az ... appsettings set --settings NAME=value` passes the value through `az.cmd`, so `cmd.exe` parses it, which can alter characters such as `%`, `^`, `&` and `!`. It is also visible in the process list. The spike set its password through the management API from a script instead, which read, extended and rewrote the settings in memory. In the real build the secrets are Key Vault references, so this applies only until then.
+   - **Consecutive requests mostly landed on different instances.** The eleven sleep invocations ran on nine distinct instances. Only two pairs of back-to-back runs shared one ([measurements file](measurements/2026-11-30-flex-http-limit.json)). This is the case the per-process CSRF token cannot survive (§2.2): a page served by one instance is routinely posted to another.
+   - **A response can vanish with no error at either end.** In the HTTP-limit measurement, both lost 60-second calls completed server-side, while the client received nothing: no status code and no gateway page. Anything that depends on a response arriving must be able to ask again. §6.2 builds that in.
 2. **Code changes (§2-§5), behind settings,** with the local mode unchanged. Each one with tests:
    - the store interface (local and blob);
    - the PEM settings;
@@ -513,7 +550,7 @@ For the hosted rehearsal against Sandbox 2 (§9), the approver list is Kiko, set
    - the CSRF change;
    - the cold-start setting;
    - the pool settings and their counter;
-   - the write deadline, if option A is chosen.
+   - Approve answering at once, the status endpoint, the polling result page, and the tracked invocation that runs the write (§6.2).
 
    SQLite for logic, `--mssql` for categories A-E (RUNBOOK §7), and the full suite on the hosting Python version before merging.
 3. **Provision:**
@@ -536,7 +573,8 @@ For the hosted rehearsal against Sandbox 2 (§9), the approver list is Kiko, set
    - the real mailbox, read-only;
    - Kiko as the only approver;
    - approve one PO end to end, and read the result page and the Sandbox 2 system note;
-   - force one write past the deadline, and confirm the alerts fire.
+   - watch the result page reach the outcome by polling, and reload it mid-write to confirm a lost page costs nothing;
+   - confirm the step 4 alerts fire, including one for a background write that raised.
 6. **Cutover, by RUNBOOK §12.** Switch the NetSuite settings to production and `PO_AGENT_DB_URL` to `sqldb-po-agent`. Then items 4-8 in order:
    - item 4 (re-read production) before anything is approved;
    - items 5-6 at the moment of cutover;
@@ -571,6 +609,9 @@ For the hosted rehearsal against Sandbox 2 (§9), the approver list is Kiko, set
 8. **NetSuite:** any IP-address restriction on the integration record, the role or the account that would refuse calls from Azure's outbound addresses.
 9. **Which classic app settings Flex rejects,** and the instance memory size and temporary storage per size.
 10. **Whether Mail.Send has been granted** (Phase 4 decision 1). Not needed for this plan, but it decides when the digest can follow. Already with IT since 2026-10-21 (request item 6).
+11. **Where Flex cuts a long HTTP response.** **Answered 2026-11-30:** Azure's front end cut the response at about 240 s, observed four times over two batches. One of the four is reclassified; §6.2 has the caveat. Microsoft documents 230 s, and the plan uses 230 (§6.2). Every invocation ran to completion server-side.
+    - **Still open: why two 60-second responses never reached the client.** One was lost in each batch, on different instances, with no explanation established. Neither appears to have failed fast: the next request began about 400 s and 600 s later respectively. That is an inference from server start times (§6.2). curl's exit code distinguishes an empty reply (52) from a reset (56) from a timeout (28). It should be on record for any re-run. Watch for lost responses in the hosted rehearsal (§9 step 5). The polling design tolerates a lost poll, but a pattern would be worth understanding before cutover.
+12. **Whether work started by an HTTP function survives after the function has returned its response,** on Flex. This decides how the write keeps running once Approve has answered (§6.2). Expect the answer to be no: a tracked invocation, such as a queue trigger, is then the mechanism. Confirm it against Microsoft Learn before building, not from the spike.
 
 **ONE REQUEST TO IT: everything this plan needs beyond Contributor on `PO-Agent-Prod`.**
 
@@ -609,7 +650,7 @@ The plan is built to need as little as possible here (§3.4). Every Azure resour
   - A CI pipeline deploying from GitHub with workload-identity federation would need an app registration and a role assignment. It would be a later, separate request.
 
 **DECISION (Kiko):**
-1. **Approve beyond 230 s:** option A, a write deadline (recommended), or option B, asynchronous writes, which reverses Phase 4 decision 2 (§6).
+1. ~~**Approve beyond 230 s:** option A, a write deadline (recommended), or option B, asynchronous writes, which reverses Phase 4 decision 2 (§6).~~ **DECIDED 2026-11-30 (Kiko), and neither option.** Approve returns immediately with a result page, and the write proceeds. The page polls a short status endpoint until the outcome is known, so no connection lasts more than a second or two (§6.2). The mechanism that keeps the write running is still to settle (CHECK item 12).
 2. **Validate the Entra ID token in the app as well as trusting Easy Auth's headers** (recommended, §4.4).
 3. **Whether anyone besides Paula needs to see the queue in production,** and therefore whether a view-only role is built (§4.2).
 4. **One always-ready instance for the HTTP group,** or accept cold starts (§2.2).

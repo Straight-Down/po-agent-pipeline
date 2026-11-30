@@ -2056,6 +2056,8 @@ So this run **proves the pipeline runs end to end on real vendor documents on cu
 
 Added 2026-10-21. Do these in order and tick each one only once it is verified. Steps 1-4, 7 and 8 can be done any time before cutover. Steps 5-6 happen at the moment of cutover and not before. (Steps 7 and 8 were added on 2026-11-18 and numbered last so that the existing references to 5 and 6 stay valid.)
 
+**Open before cutover, not a numbered item: the SQL server already accepts connections from any Azure address** (read 2026-11-30). `sql-po-agent-prod` has `AllowAllWindowsAzureIps`, the portal's "Allow Azure services", so connections from any Azure subscription's addresses reach both `sqldb-po-agent` and `sqldb-po-agent-test`. A login is still required. The rule predates this project's work, and nothing records who set it or why. Whether production keeps it is an open decision: `PO-Update-Automation-Deployment-Plan.md` §10, CHECK item 5 and decision 12. Leave the rule as it is until that is decided, and find out what relies on it before removing it.
+
 - [x] **1. The write path never sends `custcol_override_expected_receipt` or `custcol_sd_updatedreceiptdate`, and code enforces it.** A test must fail if either field is sent. Production PO 1624's sixteen UPS lines (29-44) carry deliberate human-entered values in both fields.
   **VERIFIED 2026-11-02, and settled more broadly than asked: no date field at all, `expectedReceiptDate` included.** Two layers, each with a test that fails if a date field is sent:
   - `netsuite_client.normalize_line_fields` writes quantity only and refuses every date field by either spelling, so `update_po_line` cannot send one for any caller (`test_client_offline.py::test_field_normalization`, `::test_update_payload_shape`).

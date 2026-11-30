@@ -1,6 +1,6 @@
 # PO Update Automation — Deployment Plan (hosting)
 
-**Status:** PLAN ONLY, 2026-11-18. Nothing here is built or provisioned. It covers moving the PO Agent from hand-started commands on Kiko's laptop to an Azure Function App. Read `RUNBOOK.md` §2 (what is built), §11 ("Not started: production cutover") and §12 (the cutover checklist) first: this plan serves them, and does not replace them.
+**Status:** PLAN ONLY (2026-11-18; spike results added 2026-11-30). Nothing here is built or provisioned. The one exception is the throwaway §9 step 1 spike app, `func-po-agent-spike`. Its SQL probe is finished, and the test database password was removed from its settings on 2026-11-30. It is kept for two open spike questions: Easy Auth on Flex, and a timer beside the HTTP app. Delete it once those are answered. It covers moving the PO Agent from hand-started commands on Kiko's laptop to an Azure Function App. Read `RUNBOOK.md` §2 (what is built), §11 ("Not started: production cutover") and §12 (the cutover checklist) first: this plan serves them, and does not replace them.
 
 **Target shape (given):** one Azure Function App on the **Flex Consumption** plan, hosting:
 - the **poller**, plus the extraction that follows it, on a **timer trigger**;
@@ -53,7 +53,7 @@ The library code (`poller.poll_once`, `extract_pending.extract_pending`, `ingest
 
 - **New `function_app.py` at the repo root.** It is the composition root, and neither `review_app/` nor the pipeline modules import it.
   - It builds the review app's FastAPI instance from hosting settings and serves it with `func.AsgiFunctionApp(app=..., http_auth_level=func.AuthLevel.ANONYMOUS)`. Anonymous at the function-key level, because the browser cannot send a function key. Access control is Easy Auth's job (§4).
-  - It registers the timer function on that same app object. `AsgiFunctionApp` is a `FunctionApp`, so it should take a `@app.timer_trigger` too. **Verify in the first spike (§9).**
+  - It registers the timer function on that same app object. `AsgiFunctionApp` is a `FunctionApp`, so it should take a `@app.timer_trigger` too. **Verify in the first spike (§9).** Still open after the 2026-11-30 spike, which did not test it.
 - **Timer function `poll_and_extract`.** It calls `poller.poll_once(engine, graph_client, mailbox, store, ...)` and then `extract_pending.extract_pending(engine, limit=..., client=NetSuiteClient(config=...))`, with what is now `main()`'s argument handling turned into settings.
   - It never calls `poller.main()` or `extract_pending.main()`: those parse a command line, `print`, and return exit codes.
 - **`host.json`:**
@@ -157,12 +157,18 @@ The library code (`poller.poll_once`, `extract_pending.extract_pending`, `ingest
   - Microsoft Learn currently lists Python 3.10-3.14 as GA on Flex Consumption, with 3.15 in preview.
   - A mid-2026 Q&A thread reported remote builds failing for 3.14 on Flex.
   - **CHECK IN PORTAL:** `az functionapp list-flexconsumption-runtimes --location westus2 --runtime python`. West US 2 is where `sqldb-po-agent` is (RUNBOOK §5, confirmed 2026-11-18).
+  - **Answered for 3.14 by the spike, 2026-11-30:** `func-po-agent-spike` (Flex, West US 2, Python 3.14) built remotely with `func azure functionapp publish --build remote`, `pyodbc` 5.3.0 included. It ran **Python 3.14.10 on Ubuntu 24.04.5**. The 3.14 build failure reported in the Q&A thread did not occur on this one build. The local venv is 3.14.6: same minor version, different patch.
   - Pick the highest GA version that builds there. Run the **full suite on that exact version** before deploying, on SQLite and once on `--mssql` (RUNBOOK §7).
 - **The ODBC driver:**
   - Microsoft pairs Python 3.11+ with **ODBC Driver 18**.
-  - Whether the driver is **preinstalled on the Linux Flex image is contradicted between sources**, and Flex does not run custom containers.
-  - **CHECK IN PORTAL (spike, §9):** deploy a one-function app that logs `pyodbc.drivers()` and opens a connection to the test database.
-  - If Driver 18 is absent, the fallback is a different SQL Server driver package, and that needs its own dual-dialect run (RUNBOOK §7, category E). Decide it then, not now.
+  - Whether the driver is **preinstalled on the Linux Flex image is contradicted between sources**, and Flex does not run custom containers. **Observed once by the spike, 2026-11-30 (Python 3.14, West US 2): ODBC Driver 18 was preinstalled and registered.** Treat that as one observation until the hosted rehearsal confirms it (§9 step 5).
+    - `/etc/odbcinst.ini` registers `ODBC Driver 18 for SQL Server` at `/opt/microsoft/msodbcsql18/lib64/libmsodbcsql-18.7.so.1.1`. A second library, 18.6, is also on disk. `pyodbc.drivers()` lists only Driver 18.
+    - An HTTP-triggered function opened a connection to `sqldb-po-agent-test` in 0.14 s as the contained user `po_agent_test_runner` (not `dbo`). It used an ODBC connection string from app settings, with `Encrypt=yes` and `TrustServerCertificate=no`, and `SELECT 1` returned 1. The driver reported **18.07.0001**, the same version as the workstation's Windows driver, which the `--mssql` runs use.
+    - The firewall was not changed for it. The connection must have come in through the existing `AllowAllWindowsAzureIps` rule (§10, CHECK item 5). That is inferred, not read from a log: the only other rule admits a single workstation address.
+    - **What it does not prove:**
+      - that the image keeps the driver. Microsoft updates the image. Re-confirm at the hosted rehearsal (§9 step 5), and pin nothing to the 18.7 file name;
+      - that the production path works. Neither the production contained user nor `sqldb-po-agent` was used. The same server-level firewall rule covers both databases, so the network path should be the same, but that is untested.
+  - If Driver 18 is ever absent, the fallback is a different SQL Server driver package, and that needs its own dual-dialect run (RUNBOOK §7, category E). Not needed today.
 
 ---
 
@@ -268,7 +274,7 @@ These are set by the platform or the deployment:
 
 **CHECK IN PORTAL:** Easy Auth on Flex Consumption.
 - A 2024 Microsoft answer said it was not enabled on Flex. The current migration guidance and recent user reports describe it working, but no Flex-specific page states it.
-- Confirm it in the first spike.
+- Confirm it in the first spike. Still open after the 2026-11-30 spike, which did not test it.
 
 ### 4.2 Restricting it to named users: two layers
 
@@ -477,6 +483,7 @@ For the hosted rehearsal against Sandbox 2 (§9), the approver list is Kiko, set
    - **The harness guards are unchanged:** `*-test` names only, never as `dbo`.
    - **The repo holds third-party vendor data** (RUNBOOK §5: it must stay private), so the machine's disk holds it too. Keep the machine in `PO-Agent-Prod`, with no public inbound access beyond what is needed to reach it. Prefer Bastion, or a just-in-time SSH rule.
    - **Allow the machine through the SQL server's firewall** (within Contributor). With the VM in a VNet, a VNet rule or private endpoint is better than an IP rule, and it is the same choice production faces (§10, CHECK item 5).
+     - **Today a machine in Azure needs no rule of its own,** because the server already admits any Azure address (`AllowAllWindowsAzureIps`, read 2026-11-30; §10 CHECK item 5). Do not rely on that. Whether that rule stays is open (§10 decision 12). Give the runner its own rule, so the runner keeps working if that rule is removed.
    - **Run it on the hosting Python version** (§2.6). The same machine then also answers "does the suite pass on the Python version Flex will run".
 4. **Keep logging every full run in lesson 33's table,** with where it was run from, so laptop rows and Azure rows can be told apart.
 
@@ -485,13 +492,19 @@ For the hosted rehearsal against Sandbox 2 (§9), the approver list is Kiko, set
 ## 9. Order of work (when it is built)
 
 1. **Spike, in a throwaway Function App in the target region.** Confirm, before writing the real thing:
-   - the Python version builds remotely;
-   - ODBC Driver 18 is present and connects to `sqldb-po-agent-test` as a contained database user (the test runner), with the connection string in app settings;
-   - Easy Auth works on Flex in this tenant, and the principal header arrives;
-   - `AsgiFunctionApp` takes a timer trigger beside the ASGI app;
-   - temporary storage is writable, and how large it is.
+   - the Python version builds remotely. **Confirmed 2026-11-30 for 3.14** (§2.6);
+   - ODBC Driver 18 is present and connects to `sqldb-po-agent-test` as a contained database user (the test runner), with the connection string in app settings. **Confirmed 2026-11-30** (§2.6);
+   - Easy Auth works on Flex in this tenant, and the principal header arrives. *Not yet tested;*
+   - `AsgiFunctionApp` takes a timer trigger beside the ASGI app. *Not yet tested;*
+   - temporary storage is writable, and how large it is. *Not yet tested.*
 
    Delete the spike afterwards.
+
+   **Found while setting up the spike (2026-11-30), relevant to the real build:**
+   - **Application Insights could not be created with the app.** The portal put its Log Analytics workspace in `DefaultResourceGroup-WUS2`, where Kiko has no rights. For the real app, create the workspace in `PO-Agent-Prod` first and point Application Insights at it (CHECK item 6).
+   - **A Flex app's hostname is not `<app name>.azurewebsites.net`.** The spike's was `func-po-agent-spike-<random suffix>.westus2-01.azurewebsites.net`, and `az functionapp show --query defaultHostName` returned nothing for it. Read the hostname from the deploy output or the portal's Overview page. The Easy Auth redirect URI in the IT request (§10 request item 1) has to use this real hostname, so it cannot be filled in until the real app exists.
+   - **The first health check after deploy timed out** at 100 s, and the retry found the host running. The cause was not established; a cold start is likely. It may recur on the real app's first deploy.
+   - **Setting a secret app setting from a script:** `az ... appsettings set --settings NAME=value` passes the value through `az.cmd`, so `cmd.exe` parses it, which can alter characters such as `%`, `^`, `&` and `!`. It is also visible in the process list. The spike set its password through the management API from a script instead, which read, extended and rewrote the settings in memory. In the real build the secrets are Key Vault references, so this applies only until then.
 2. **Code changes (§2-§5), behind settings,** with the local mode unchanged. Each one with tests:
    - the store interface (local and blob);
    - the PEM settings;
@@ -537,16 +550,23 @@ For the hosted rehearsal against Sandbox 2 (§9), the approver list is Kiko, set
 ## 10. To check in the portal, and decisions for Kiko
 
 **CHECK IN PORTAL (facts the repo cannot give):**
-1. **Flex availability, and the Python versions with remote build,** in **West US 2**: `sqldb-po-agent`'s region, confirmed 2026-11-18 (RUNBOOK §5). Use `az functionapp list-flexconsumption-runtimes --location westus2 --runtime python`.
+1. **Flex availability, and the Python versions with remote build,** in **West US 2**: `sqldb-po-agent`'s region, confirmed 2026-11-18 (RUNBOOK §5). Use `az functionapp list-flexconsumption-runtimes --location westus2 --runtime python`. **Partly answered 2026-11-30:** Flex is available in West US 2, and Python 3.14 builds remotely there (§2.6). Other versions were not checked.
 2. **The production database's idle-connection behaviour,** for `pool_recycle`. Its tier is now confirmed: Basic, 2 GB maximum, in resource group `PO-Agent-Prod`, subscription `SLR-Pipeline-Production`, West US 2 (RUNBOOK §5, 2026-11-18).
-3. **ODBC Driver 18 on the Flex Python image.** Sources conflict. Settled by the spike.
+3. **ODBC Driver 18 on the Flex Python image.** Sources conflict. **Observed once, 2026-11-30, by the spike:** present (18.07.0001), and it connected to the test database (§2.6). Not settled until the hosted rehearsal re-confirms it.
 4. **Easy Auth on Flex in this tenant.** Sources conflict on Flex specifically. Also:
    - the Entra side is in the IT request below;
    - **the user object ids** for `PO_AGENT_APPROVERS` (app settings only, never in the repo).
 5. **Azure SQL network access.** The current firewall rules; whether "allow Azure services" is on; and whether a private endpoint with VNet integration is wanted (Flex supports VNet integration). Flex outbound addresses are not fixed.
+   - **Partly answered 2026-11-30: the server already accepts connections from any Azure address.** Read with `az sql server firewall-rule list` and `az sql server show` on `sql-po-agent-prod` before the §9 spike. Nothing was changed.
+     - **`AllowAllWindowsAzureIps` (0.0.0.0-0.0.0.0) is present.** That is the portal's "Allow Azure services and resources to access this server". It admits traffic from any Azure address, in any customer's subscription, not only this one's. A login is still required.
+     - **It predates this work,** and nothing in the repo records who set it or why. It is server-level, so it covers `sqldb-po-agent` (production) as well as `sqldb-po-agent-test`. Leave it exactly as it is until the decision below is made. Removing it could break something that relies on it.
+     - **The only other rule** is a single-address rule for one workstation, named `ClientIp-2026-9-21_10-21-57` after its creation date.
+     - **Public network access is Enabled.**
+   - **Still open:** whether a private endpoint with VNet integration is wanted.
+   - **DECISION (Kiko), open: whether production keeps accepting connections from any Azure address** (decision 12 below). The hosted app would reach the server through this rule today, with no further change. The alternatives are a VNet rule or a private endpoint, with the rule removed once nothing depends on it.
    - The server is in `PO-Agent-Prod`, so its firewall rules are within Contributor.
    - A VNet and private endpoint created inside `PO-Agent-Prod` are within Contributor too. Only a VNet or private DNS zone owned elsewhere is an IT item (below).
-6. **Whether a Key Vault and an Application Insights or Log Analytics workspace already exist,** and who receives alerts.
+6. **Whether a Key Vault and an Application Insights or Log Analytics workspace already exist,** and who receives alerts. If no workspace exists in `PO-Agent-Prod`, create one there first: the portal's default is `DefaultResourceGroup-WUS2`, which Contributor on `PO-Agent-Prod` cannot write to (found 2026-11-30, §9 step 1).
 7. **Conditional Access for workload identities** on the Graph app registration's service principal: would calls from Azure be blocked? This is an IT question (request item 5).
 8. **NetSuite:** any IP-address restriction on the integration record, the role or the account that would refuse calls from Azure's outbound addresses.
 9. **Which classic app settings Flex rejects,** and the instance memory size and temporary storage per size.
@@ -604,6 +624,10 @@ The plan is built to need as little as possible here (§3.4). Every Azure resour
 
     Settle "who may clear" together with the view-only question (decision 3).
 11. **Where the SQL Server test suite runs** (§8.5). First, one measured run from an Azure VM in West US 2, compared with the laptop runs. Then a VM (recommended to start), a container job, or a GitHub self-hosted runner. And whether the test database goes back to Basic for the comparison.
+12. **Whether `sql-po-agent-prod` keeps accepting connections from any Azure address in production** (CHECK item 5).
+    - `AllowAllWindowsAzureIps` is on today (read 2026-11-30). It predates this work, and it covers both the production database and `sqldb-po-agent-test`.
+    - Keep it, or move to a VNet rule or private endpoint and then remove it.
+    - Before removing it, find out what relies on it.
 
 ---
 

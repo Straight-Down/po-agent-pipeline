@@ -1,6 +1,6 @@
 # PO Update Automation — Deployment Plan (hosting)
 
-**Status:** PLAN ONLY (2026-11-18; spike results, the measured HTTP limit and the long-Approve decision added 2026-11-30). Nothing here is built or provisioned. The one exception is the throwaway §9 step 1 spike app, `func-po-agent-spike`. Its SQL probe is finished, and the test database password was removed from its settings on 2026-11-30. Its HTTP-limit measurement is finished too (§6.2). It is kept for the open spike questions in §9 step 1: Easy Auth on Flex, a timer beside the HTTP app, and temporary storage. Delete it once those are answered. It covers moving the PO Agent from hand-started commands on Kiko's laptop to an Azure Function App. Read `RUNBOOK.md` §2 (what is built), §11 ("Not started: production cutover") and §12 (the cutover checklist) first: this plan serves them, and does not replace them.
+**Status:** PLAN ONLY (2026-11-18; spike results, the measured HTTP limit and the long-Approve decision added 2026-11-30; CHECK item 12 answered for warm instances, and how the write is triggered decided, 2026-12-07). Nothing here is built or provisioned. The one exception is the throwaway §9 step 1 spike app, `func-po-agent-spike`. Its SQL probe is finished, and the test database password was removed from its settings on 2026-11-30. Its HTTP-limit measurement is finished too (§6.2), and so is its background-work measurement (§10, CHECK item 12). It is kept for the open spike questions in §9 step 1: Easy Auth on Flex, a timer beside the HTTP app, and temporary storage. Delete it once those are answered. It covers moving the PO Agent from hand-started commands on Kiko's laptop to an Azure Function App. Read `RUNBOOK.md` §2 (what is built), §11 ("Not started: production cutover") and §12 (the cutover checklist) first: this plan serves them, and does not replace them.
 
 **Target shape (given):** one Azure Function App on the **Flex Consumption** plan, hosting:
 - the **poller**, plus the extraction that follows it, on a **timer trigger**;
@@ -417,7 +417,20 @@ For the hosted rehearsal against Sandbox 2 (§9), the approver list is Kiko, set
   - **A bound on polling.** If no outcome arrives within a set time, the page stops polling and shows what the records say. A write that never started, or that started and never finished, is shown as such in plain words. Only then is "send again" offered. The page never polls forever.
   - **A background write that raises must still reach the reviewer.** Today `review_app/app.py` turns a raised `write_po_batch` into the "NetSuite may not have been updated" page. A write that runs apart from the request has no browser to show that page to. So the failure has to be recorded where the status endpoint and the result page read it, and logged at ERROR for the §9 alerts. Otherwise it is a silent failure. The unrecorded-writes banner covers only a failure to record an attempt, not this.
   - **A lost Approve response.** The Approve POST can lose its response like any other request. The page must recover without a second approval. For example, the POST records the verdicts and the write marker, then redirects to the result page, and a repeated Approve on a PO whose write is already started leads to that same result page. It must not lead to the fingerprint refusal, whose message would confuse here.
-  - **OPEN, to settle when building: how the write keeps running after Approve has answered.** As generally documented for Functions, an invocation ends when the function returns its response. The host is not known to wait for work left running after that, so a scale-in or recycle could stop it mid-write. **CHECK** this against Microsoft Learn before building (§10, CHECK item 12). The likely shape is a second, tracked invocation in the same app: for example, Approve enqueues the PO and a queue-triggered function runs `write_po_batch`. That starts within seconds, so it is a mechanism, not a queue "for a later run", and it does not reopen the decision. The spike does not settle this. Its eleven completions show that an invocation runs to its end when its response is lost, not that work left running after a response is sent survives.
+  - **DECIDED 2026-12-07 (Kiko): how the write keeps running after Approve has answered.**
+    - **Step 3 triggers the write as an asyncio task or a thread, started before Approve's response. Never FastAPI's `BackgroundTasks`.**
+    - **Why.** On warm instances both kinds of work survive the response for at least 60 s, observed twice per mode. `BackgroundTasks` defers the response until the work completes (§10, CHECK item 12).
+    - **What recovers a write killed by a scale-in or recycle: the claim, the expiry and the takeover cap** (migration 0019; the rules in `schema.py`'s comment on `po_writes`).
+      - A worker that dies leaves its claim to expire.
+      - The expired request is then dispatched again and taken over, at most three times. At the cap it is finished FAILED and shown to the reviewer, never retried automatically.
+      - A takeover after a write that DID land is covered by the write path's re-read and ALREADY_PRESENT.
+    - **That recovery is now load-bearing, not a backstop.** How long untracked work survives once instances scale in is still open (CHECK item 12). So killing a write mid-flight is an expected event on this mechanism, not an edge case.
+      - The sweeper that re-dispatches expired claims (the `po_writes` rules) has to be built with step 3, not after it.
+      - The claim's expiry must stay longer than the longest write.
+    - **Supersedes** the earlier expectation here: a second, tracked invocation, with Approve enqueueing the PO for a queue-triggered function. That remains the fallback if the recovery path proves insufficient in the hosted rehearsal (§9 step 5).
+    - **What the spike did and did not show.**
+      - It showed that work started before a response runs on after it, on a warm instance, for 60 s.
+      - Its earlier eleven completions (the HTTP-limit runs) showed only that an invocation runs to its end when its response is LOST.
   - **Two writes for one PO must never run at once. This is a design item, not only a test item.**
     - **A second run AFTER a write landed is covered:** its re-read finds the line moved off `current_quantity` and refuses it.
     - **Two runs at the SAME time are not covered.** A queue redelivering a message whose first invocation is still running, or a "send again" during a write, gives two runs. Both can pass the re-read before either PATCH lands, and both then send.
@@ -539,6 +552,10 @@ For the hosted rehearsal against Sandbox 2 (§9), the approver list is Kiko, set
    - `AsgiFunctionApp` takes a timer trigger beside the ASGI app. *Not yet tested;*
    - temporary storage is writable, and how large it is. *Not yet tested;*
    - where Flex cuts a long HTTP request. **Measured 2026-11-30: at 240 s, by Azure's front end, observed four times over two batches** (one reclassified; caveat in §6.2). All eleven invocations completed server-side. Two 60-second responses never reached the client, with no explanation established. This led to the long-Approve decision (§6.2).
+   - whether work started before a response keeps running after it. **Answered 2026-12-07 for warm instances** (§10, CHECK item 12).
+     - An asyncio task or a thread: yes, for at least 60 s, observed twice per mode.
+     - FastAPI's `BackgroundTasks`: no. It holds the response until the work is done.
+     - How long untracked work survives a scale-in is still open, so the write relies on its recovery path (§6.2).
 
    Delete the spike afterwards.
 
@@ -618,7 +635,24 @@ For the hosted rehearsal against Sandbox 2 (§9), the approver list is Kiko, set
 10. **Whether Mail.Send has been granted** (Phase 4 decision 1). Not needed for this plan, but it decides when the digest can follow. Already with IT since 2026-10-21 (request item 6).
 11. **Where Flex cuts a long HTTP response.** **Answered 2026-11-30:** Azure's front end cut the response at about 240 s, observed four times over two batches. One of the four is reclassified; §6.2 has the caveat. Microsoft documents 230 s, and the plan uses 230 (§6.2). Every invocation ran to completion server-side.
     - **Still open: why two 60-second responses never reached the client.** One was lost in each batch, on different instances, with no explanation established. Neither appears to have failed fast: the next request began about 400 s and 600 s later respectively. That is an inference from server start times (§6.2). curl's exit code distinguishes an empty reply (52) from a reset (56) from a timeout (28). It should be on record for any re-run. Watch for lost responses in the hosted rehearsal (§9 step 5). The polling design tolerates a lost poll, but a pattern would be worth understanding before cutover.
-12. **Whether work started by an HTTP function survives after the function has returned its response,** on Flex. This decides how the write keeps running once Approve has answered (§6.2). Expect the answer to be no: a tracked invocation, such as a queue trigger, is then the mechanism. Confirm it against Microsoft Learn before building, not from the spike.
+12. **Whether work started by an HTTP function survives after the function has returned its response,** on Flex. This decides how the write keeps running once Approve has answered (§6.2).
+    - **ANSWERED 2026-12-07 for warm instances (Kiko), from the spike.** It does survive:
+      - **an asyncio task or a thread started before the response keeps running for at least 60 seconds afterwards;**
+      - observed twice per mode, at 16:31 and 17:39 UTC;
+      - every run did all 31 of its ticks: 30 came after the client had its response, the last 60.3 s after it, and each run finished cleanly.
+    - **FastAPI's `BackgroundTasks` does NOT survive the response,** and must not be used for the write.
+      - Under `AsgiFunctionApp`, the response is held until the background work completes.
+      - The client got its 200 after 63.5 s and 63.6 s on a 60-second run, 0.0 s after the last tick, and no tick came after it.
+      - So it is the synchronous write with a different name, and it would meet the same 240 s cut.
+    - **How it was measured.** `GET /bg?mode=task|thread|bgtasks&tag=T` on `func-po-agent-spike`:
+      - it writes a record to the app's storage container `spike-bg` before responding, then rewrites it every 2 s for 60 s;
+      - each run's ticks were compared with the time its response reached the client;
+      - the code is `C:\dev\po-agent-spike\function_app.py`, outside the repo.
+    - **Still open: how long untracked work survives once instances scale in.** These were warm instances, and none was scaled in or recycled within 60 s. Nothing here shows that the platform keeps an instance alive for work it is not tracking. A real write is about 11 s, a minute or two when NetSuite stalls, and up to about 18 minutes in the theoretical worst case (§6.1). **That is why the write's recovery path matters** (§6.2, the decision below).
+    - **Supersedes:**
+      - the expectation that the answer would be no;
+      - "confirm it against Microsoft Learn before building, not from the spike". Kiko took the answer from the spike, for warm instances, on 2026-12-07.
+      - The queue trigger stays the fallback if the recovery path proves insufficient.
 
 **ONE REQUEST TO IT: everything this plan needs beyond Contributor on `PO-Agent-Prod`.**
 

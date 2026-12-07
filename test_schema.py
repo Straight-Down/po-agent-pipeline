@@ -798,6 +798,89 @@ def test_po_write_marker_and_expiring_claim() -> None:
         claimed_at=later, claim_expires_at=NOW, claim_count=1)
 
 
+def test_two_concurrent_requests_on_one_po_the_second_is_refused() -> None:
+    """
+    THE guard the Approve rework rests on (Kiko, 2026-12-07): two Approves on one PO,
+    racing. Each runs in its own transaction and both insert an open `po_writes` row.
+    Each checks for an open request first, but neither can see the other's
+    uncommitted row, so both pass that check, and only `ux_po_writes_one_open_per_po`
+    stands between them and two writes at once.
+
+    A REAL race, not two inserts in a row: transaction A inserts and holds its
+    transaction open; transaction B, on a second connection, inserts while A is
+    uncommitted. B must WAIT on A -- the uniqueness check blocks on A's row on SQL
+    Server, and on SQLite B waits for the database's write lock -- and, once A
+    commits, be refused with `IntegrityError` (what `review_app.data.approve` and
+    `request_write` catch), raised by THIS index. Asserting the wait is what makes
+    the test a race: run sequentially, B would fail at once and the check fails.
+    """
+    section("a race: two concurrent transactions open a request on one PO; the index refuses one")
+    import threading
+    import time
+
+    hold = 1.5  # seconds A keeps its transaction open after inserting
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+        # A FILE on SQLite: two connections must see one database (in memory, each
+        # connection gets its own). On a server, the shared test database.
+        engine = dt_target.fresh_engine(sqlite_file=Path(td) / "race-test.db")
+        try:
+            with engine.begin() as conn:
+                po = mk_po(conn, mk_shipment(conn, origin="PAULA_DIRECTED"))
+
+            def row(by):
+                return {"id": sc.new_id(), "shipment_po_id": po, "started_at": NOW,
+                        "started_by": by, "claim_token": sc.new_id(), "claimed_at": NOW,
+                        "claim_expires_at": NOW + dt.timedelta(minutes=30), "claim_count": 1}
+
+            a_inserted, a_result = threading.Event(), {}
+
+            def transaction_a():
+                try:
+                    with engine.begin() as conn:
+                        conn.execute(po_writes.insert(), row("A <a@example.test>"))
+                        a_inserted.set()
+                        time.sleep(hold)  # B runs its insert inside this window
+                    a_result["committed"] = True
+                except Exception as exc:  # noqa: BLE001 -- reported by the check below
+                    a_result["error"] = exc
+                    a_inserted.set()
+
+            thread = threading.Thread(target=transaction_a)
+            thread.start()
+            a_inserted.wait(timeout=60)
+            started = time.monotonic()
+            refusal = other = None
+            try:
+                with engine.begin() as conn:
+                    conn.execute(po_writes.insert(), row("B <b@example.test>"))
+            except IntegrityError as exc:
+                refusal = exc
+            except Exception as exc:  # noqa: BLE001 -- the wrong error is the finding
+                other = exc
+            waited = time.monotonic() - started
+            thread.join(timeout=60)
+
+            check(a_result.get("committed") is True, "transaction A commits its request",
+                  repr(a_result.get("error"))[:90] if "error" in a_result else "")
+            message = str(refusal.orig) if refusal is not None else ""
+            check(refusal is not None and ("ux_po_writes_one_open_per_po" in message
+                                           or "po_writes.shipment_po_id" in message),
+                  "transaction B is refused with IntegrityError, by the one-open-per-PO index",
+                  message.splitlines()[0][:110] if message
+                  else f"{type(other).__name__}: {other}"[:110] if other else "no error raised")
+            check(waited >= hold * 0.8,
+                  "and B WAITED on A before being refused: the two were concurrent, not one "
+                  "after the other", f"waited {waited:.2f}s of A's {hold}s")
+            with engine.connect() as conn:
+                open_rows = conn.execute(select(po_writes.c.started_by)
+                                         .where(po_writes.c.shipment_po_id == po)
+                                         .where(po_writes.c.finished_at.is_(None))).scalars().all()
+            check(open_rows == ["A <a@example.test>"],
+                  "afterwards exactly one request is open, and it is A's", str(open_rows))
+        finally:
+            engine.dispose()
+
+
 def test_message_id_dedup() -> None:
     section("dedup axis 1: the Graph message id")
     engine = fresh_db()

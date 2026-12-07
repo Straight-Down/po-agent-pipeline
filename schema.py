@@ -1043,6 +1043,98 @@ write_attempts = Table(
     ),
 )
 
+#: One row per request to write a PO's approved lines to NetSuite: an Approve, or
+#: a "send again". Migration 0019; Deployment Plan section 6.2, the long-Approve
+#: decision (Kiko, 2026-11-30): Approve answers at once, the write runs apart from
+#: the request, and the result page polls.
+#:
+#: **`started_at` is the durable "write started" marker.** Approve writes the row
+#: in the SAME transaction as the verdicts, before it answers. A write that is
+#: queued, or mid-flight in another invocation, has no `write_attempts` row yet,
+#: so without this row "in progress" and "never started" read the same -- and
+#: "send again" would be offered for a write that is running.
+#:
+#: **The claim is the lock.** The invocation that performs the write takes it
+#: with ONE conditional UPDATE -- set `claim_token`, `claimed_at`,
+#: `claim_expires_at` and `claim_count + 1` WHERE `finished_at IS NULL AND
+#: (claim_token IS NULL OR claim_expires_at <= now)` -- and writes only if that
+#: touched one row. A queue redelivery, or a second click, finds the claim held and
+#: stops. The idempotency key cannot do this job: `write_po_batch` mints a fresh
+#: one per PATCH request.
+#:
+#: **The expiry is what stops a write that died mid-flight deadlocking the PO.** A
+#: worker killed mid-write never releases its claim; once `claim_expires_at` has
+#: passed, the next attempt may take it over (`claim_count` counts every claim
+#: taken). So the expiry MUST be longer than the longest write a worker can make,
+#: or be renewed while it runs. Otherwise a live write's claim is taken over and
+#: two writes run at once -- the case the claim exists to prevent. A takeover after
+#: a write that DID land is covered by the write path's re-read and ALREADY_PRESENT.
+#:
+#: **One open request per PO** (`ux_po_writes_one_open_per_po`), independent of
+#: the claim: two requests can never both be in flight.
+#:
+#: **Rules for the code that uses this table** (step 2; the schema cannot enforce
+#: them, so they are written here):
+#: - **Finish is fenced by the token:** `... SET finished_at WHERE id = :id AND
+#:   claim_token = :mine`. Otherwise a worker whose claim was taken over could
+#:   stamp COMPLETED on the request its successor is still writing.
+#: - **A person's GIVEN_UP only applies to an unclaimed or expired request.**
+#:   Giving up a request a worker holds would let a new request open while that
+#:   write still runs -- the case this table exists to prevent.
+#: - **One clock decides expiry.** Workers on different instances compare
+#:   `claim_expires_at` with "now"; take both from the same source (the database
+#:   server's UTC time, or a single documented rule), or clock skew moves expiry.
+#: - **A clean failure finishes; it does not release.** A worker that ran to its
+#:   end records each line in write_attempts and sets COMPLETED, even if every line
+#:   failed. COMPLETED means the worker finished, not that the writes succeeded;
+#:   "send again" opens a new request. Only a worker that DIES leaves a claim to
+#:   expire.
+#: - **Renewal**, if used, extends `claim_expires_at` WHERE `claim_token = :mine
+#:   AND finished_at IS NULL`; `claimed_at` and `claim_count` stay as they are.
+#:
+#: **Every CHECK tests NULL explicitly.** A CHECK passes when its expression is
+#: NULL on both engines, so `finish_reason IN (...)` alone would admit a finished
+#: row with no reason.
+po_writes = Table(
+    "po_writes",
+    metadata,
+    Column("id", Unicode(36), primary_key=True),
+    Column("shipment_po_id", Unicode(36), ForeignKey("shipment_pos.id"), nullable=False),
+    Column("started_at", DateTime, nullable=False),
+    # Who asked for the write, in the same form and width as `verdict_by`.
+    Column("started_by", Unicode(320), nullable=False),
+    # The claim: all three set together, or none (CHECK below).
+    Column("claim_token", Unicode(36)),
+    Column("claimed_at", DateTime),
+    Column("claim_expires_at", DateTime),
+    # Claims taken so far; 0 = never claimed. More than 1 means a takeover.
+    Column("claim_count", Integer, nullable=False, default=0),
+    # COMPLETED: the worker ran to its end -- NOT that the writes succeeded; each
+    # line's outcome is in write_attempts. GIVEN_UP: a person left the unwritten
+    # lines as they are.
+    Column("finished_at", DateTime),
+    Column("finish_reason", Unicode(16)),
+    CheckConstraint(
+        "(claim_count = 0 AND claim_token IS NULL AND claimed_at IS NULL "
+        "AND claim_expires_at IS NULL) OR "
+        "(claim_count > 0 AND claim_token IS NOT NULL AND claimed_at IS NOT NULL "
+        "AND claim_expires_at IS NOT NULL AND claim_expires_at > claimed_at)",
+        name="claim",
+    ),
+    CheckConstraint(
+        "(finished_at IS NULL AND finish_reason IS NULL) OR "
+        "(finished_at IS NOT NULL AND finish_reason IS NOT NULL "
+        "AND finish_reason IN ('COMPLETED','GIVEN_UP'))",
+        name="finish",
+    ),
+)
+Index(
+    "ux_po_writes_one_open_per_po",
+    po_writes.c.shipment_po_id,
+    unique=True,
+    **_partial("finished_at IS NULL"),
+)
+
 audit_log = Table(
     "audit_log",
     metadata,

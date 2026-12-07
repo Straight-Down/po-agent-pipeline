@@ -1080,6 +1080,10 @@ ENGINES_BUILT_OUTSIDE_THE_HARNESS = {
         "builds from dialect_target.migration_url(), so it DOES follow the switch (but "
         "gets no connection retry); it drives Alembic up and down, which needs a "
         "database Alembic built, not one fresh_engine() pre-empts",
+    ("test_schema.py", "test_0019_downgrade_refuses_an_open_write"):
+        "builds from dialect_target.migration_url(), so it DOES follow the switch (but "
+        "gets no connection retry); it drives Alembic up and down, which needs a "
+        "database Alembic built, not one fresh_engine() pre-empts",
 }
 
 

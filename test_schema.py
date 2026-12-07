@@ -33,6 +33,7 @@ from schema import (
     change_states,
     message_attachments,
     messages,
+    po_writes,
     proposed_changes,
     shipment_pos,
     shipment_sources,
@@ -523,6 +524,180 @@ def test_0018_downgrade_refuses_an_unprocessable_message() -> None:
         check("unprocessable_reason" not in cols and "unprocessable_resolved_at" not in cols,
               "with no such row, it downgrades and removes both columns")
         command.upgrade(config, "head")
+
+
+def test_0019_downgrade_refuses_an_open_write() -> None:
+    section("0019 down: refused while a write request is still open")
+    from alembic import command
+    from alembic.config import Config
+
+    with tempfile.TemporaryDirectory() as td:
+        db = Path(td) / "po-writes-test.db"
+        config = Config(str(HERE / "alembic.ini"))
+        config.set_main_option("script_location", str(HERE / "migrations"))
+        url = dt_target.migration_url(db)
+        config.set_main_option("sqlalchemy.url", url)
+        if not dt_target.is_sqlite():
+            dt_target._drop_everything(sc.connect(url))
+        command.upgrade(config, "head")
+
+        engine = sc.connect(url)
+        with engine.begin() as conn:
+            # PAULA_DIRECTED: a shipment that needs no message or attachment.
+            po = mk_po(conn, mk_shipment(conn, origin="PAULA_DIRECTED"))
+            write_id = sc.new_id()
+            conn.execute(po_writes.insert(), {
+                "id": write_id, "shipment_po_id": po, "started_at": NOW,
+                "started_by": "Kiko <kiko@example.test>", "claim_count": 0})
+        engine.dispose()
+        try:
+            command.downgrade(config, "0018")
+            refused = ""
+        except Exception as exc:  # noqa: BLE001 -- alembic wraps the migration's own error
+            refused = str(exc)
+        check("refusing to downgrade 0019" in refused,
+              "the downgrade refuses: dropping the table would forget a write is in "
+              "flight, and the old schema would offer 'send again' for it",
+              refused[:90] or "no refusal")
+        engine = sc.connect(url)
+        check("po_writes" in inspect(engine).get_table_names(),
+              "and the table is still there")
+        with engine.begin() as conn:
+            conn.execute(po_writes.update().where(po_writes.c.id == write_id).values(
+                finished_at=NOW, finish_reason="COMPLETED"))
+        engine.dispose()
+
+        command.downgrade(config, "0018")
+        engine = sc.connect(url)
+        tables = set(inspect(engine).get_table_names())
+        engine.dispose()
+        check("po_writes" not in tables,
+              "with only FINISHED requests, it downgrades and drops the table")
+        command.upgrade(config, "head")
+        engine = sc.connect(url)
+        indexes = {i["name"] for i in inspect(engine).get_indexes("po_writes")}
+        engine.dispose()
+        check("ux_po_writes_one_open_per_po" in indexes,
+              "and upgrades again, index included", str(sorted(indexes)))
+
+
+def test_po_write_marker_and_expiring_claim() -> None:
+    """
+    The two things the Approve rework rests on, enforced by the database.
+
+    The claim is taken with ONE conditional UPDATE and judged by its rowcount,
+    which is the shape the write worker will use (Deployment Plan section 6.2).
+    """
+    section("po_writes: a write-started marker, one open request per PO, an expiring claim")
+    from sqlalchemy import or_, update
+
+    engine = fresh_db()
+    ttl = dt.timedelta(minutes=30)
+
+    def mk_write(conn, po_id, **kw):
+        row = {"id": sc.new_id(), "shipment_po_id": po_id, "started_at": NOW,
+               "started_by": "Kiko <kiko@example.test>", "claim_count": 0, **kw}
+        conn.execute(po_writes.insert(), row)
+        return row["id"]
+
+    def claim(write_id, token, now):
+        with engine.begin() as conn:
+            return conn.execute(
+                update(po_writes)
+                .where(po_writes.c.id == write_id,
+                       po_writes.c.finished_at.is_(None),
+                       or_(po_writes.c.claim_token.is_(None),
+                           po_writes.c.claim_expires_at <= now))
+                .values(claim_token=token, claimed_at=now, claim_expires_at=now + ttl,
+                        claim_count=po_writes.c.claim_count + 1)
+            ).rowcount
+
+    def row(write_id):
+        with engine.connect() as conn:
+            return conn.execute(select(po_writes).where(po_writes.c.id == write_id)).one()
+
+    with engine.begin() as conn:
+        shipment = mk_shipment(conn, origin="PAULA_DIRECTED")  # needs no message
+        po = mk_po(conn, shipment)
+        other_po = mk_po(conn, shipment, printed="PO#1667", key="1667")
+        write_id = mk_write(conn, po)
+
+    # -- the marker, and one open request per PO -------------------------------
+    r = row(write_id)
+    check(r.finished_at is None and r.claim_count == 0 and r.claim_token is None,
+          "an open, unclaimed request is the 'write started' marker on its own")
+
+    # Refused by THIS index, not by any integrity error (a bad FK would also pass a
+    # bare expect_integrity). SQL Server names the index; SQLite names its column.
+    try:
+        with engine.begin() as conn:
+            mk_write(conn, po)
+        refusal = None
+    except IntegrityError as exc:
+        refusal = str(exc.orig)
+    check(refusal is not None and ("ux_po_writes_one_open_per_po" in refusal
+                                   or "po_writes.shipment_po_id" in refusal),
+          "a second OPEN request on the same PO is refused by the one-open-per-PO index",
+          (refusal or "no error raised -- the index is not enforced").splitlines()[0][:90])
+    with engine.begin() as conn:
+        mk_write(conn, other_po)
+    check(True, "an open request on ANOTHER PO is not affected")
+
+    # -- the claim ---------------------------------------------------------------
+    check(claim(write_id, "worker-a", NOW) == 1, "the first worker takes the claim")
+    check(claim(write_id, "worker-b", NOW + dt.timedelta(minutes=1)) == 0,
+          "a second worker finds the claim held and gets nothing (a redelivery, a "
+          "second click)")
+    check(row(write_id).claim_token == "worker-a", "and the claim is still worker-a's")
+    check(claim(write_id, "worker-b", NOW + ttl) == 1,
+          "once the claim has EXPIRED, another worker can take it over -- a write that "
+          "died mid-flight does not lock the PO for good")
+    r = row(write_id)
+    check(r.claim_token == "worker-b" and r.claim_count == 2,
+          "the takeover is visible: new holder, claim_count 2", f"count={r.claim_count}")
+
+    with engine.begin() as conn:
+        conn.execute(po_writes.update().where(po_writes.c.id == write_id).values(
+            finished_at=NOW + ttl, finish_reason="COMPLETED"))
+    check(claim(write_id, "worker-c", NOW + 3 * ttl) == 0,
+          "a FINISHED request can never be claimed again, however old its claim")
+    with engine.begin() as conn:
+        mk_write(conn, po)
+    check(True, "once it is finished, a new request on the same PO may open")
+
+    # -- the CHECKs, NULL cases included ----------------------------------------
+    # Each case gets its own PO, and must be refused by the NAMED constraint, so a
+    # case cannot pass by failing for some other reason.
+    keys = itertools.count(9001)
+
+    def bad(name, constraint, **kw):
+        try:
+            with engine.begin() as conn:
+                key = str(next(keys))
+                mk_write(conn, mk_po(conn, shipment, printed=f"PO#{key}", key=key), **kw)
+        except IntegrityError as exc:
+            check(constraint in str(exc.orig), name,
+                  f"refused by {constraint}" if constraint in str(exc.orig)
+                  else str(exc.orig).splitlines()[0][:90])
+            return
+        check(False, name, "no error raised -- the constraint is not enforced")
+
+    claim_ck, finish_ck = "ck_po_writes_claim", "ck_po_writes_finish"
+    later = NOW + ttl
+    bad("finished with no reason (a bare IN would let NULL through)", finish_ck,
+        finished_at=later)
+    bad("a reason with no finish time", finish_ck, finish_reason="COMPLETED")
+    bad("a reason outside COMPLETED / GIVEN_UP", finish_ck, finished_at=later,
+        finish_reason="DONE")
+    bad("a claim token with no times", claim_ck, claim_token="w", claim_count=1)
+    bad("a claim count with no claim", claim_ck, claim_count=1)
+    bad("a negative claim count", claim_ck, claim_count=-1)
+    bad("a claim with claim_count 0", claim_ck, claim_token="w", claimed_at=NOW,
+        claim_expires_at=later)
+    bad("a claim with no expiry", claim_ck, claim_token="w", claimed_at=NOW,
+        claim_count=1)
+    bad("a claim that expires before it was taken", claim_ck, claim_token="w",
+        claimed_at=later, claim_expires_at=NOW, claim_count=1)
 
 
 def test_message_id_dedup() -> None:
@@ -1234,7 +1409,11 @@ def test_foreign_keys_are_enforced() -> None:
         with engine.begin() as conn:
             n = conn.execute(text(
                 "SELECT COUNT(*) FROM sys.foreign_keys WHERE is_disabled = 0")).scalar()
-        check(n == 19, "all 19 foreign keys exist and none is disabled", str(n))
+        # Counted from the metadata, not a literal (2026-11-30): a literal 19 broke
+        # on the server, and only there, when 0019 added po_writes' foreign key.
+        declared = sum(len(t.foreign_key_constraints) for t in sc.metadata.tables.values())
+        check(n == declared,
+              f"all {declared} declared foreign keys exist and none is disabled", str(n))
     with engine.begin() as conn:
         expect_integrity(
             lambda: conn.execute(shipment_pos.insert(), {
@@ -1257,8 +1436,20 @@ def test_partial_indexes_refuse_unsupported_dialects() -> None:
     plain = {n: i for n, i in indexes.items()
              if not (i.info or {}).get("partial_predicate")}
 
-    check(len(partial) == 4, "four filtered indexes carry a predicate",
-          str(sorted(partial)))
+    # Named, not counted (2026-11-30): a count of four silently allowed one
+    # filtered index to be swapped for another. Adding or removing one is a
+    # deliberate edit here. 0019 added ux_po_writes_one_open_per_po.
+    want_partial = {
+        "ux_change_candidates_one_selected",
+        "ux_po_writes_one_open_per_po",
+        "ux_proposed_changes_canonical_key",
+        "ux_proposed_changes_one_line_per_po",
+        "ux_shipments_primary_attachment",
+    }
+    check(set(partial) == want_partial,
+          "exactly the five known filtered indexes carry a predicate",
+          str(sorted(set(partial) ^ want_partial)) if set(partial) != want_partial
+          else str(sorted(partial)))
     check(len(plain) >= 1, "and the plain indexes are marked differently",
           str(len(plain)))
 

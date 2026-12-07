@@ -4,7 +4,7 @@
 
 **Audience:** assumes general technical competence, no prior context on this specific project. Where more depth exists elsewhere, this doc points to it rather than repeating it — `PO-Update-Automation-Architecture.md` is the full design rationale; this doc is the "how do I actually run/fix/hand this off" companion.
 
-**Last updated:** 2026-11-30: §11 Phase 4 decision 2 amended for the hosted app. 2026-11-18: §2, §3 item 1, §5 and §11 brought up to date. Other sections carry their own dates. Migrations run 0001-0018, and 0018 is head.
+**Last updated:** 2026-12-07: §2's date and its intake row brought up to date. 2026-11-30: §11 Phase 4 decision 2 amended for the hosted app; §3 item 1 and §6 item 11 record Paula's forwarding rule and its 91 unprocessable forwards. 2026-11-18: §2, §3 item 1, §5 and §11 brought up to date. Other sections carry their own dates. Migrations run 0001-0018, and 0018 is head.
 
 ---
 
@@ -12,14 +12,14 @@
 
 Paula (Supply Chain Manager) gets emails from vendors when a shipment goes out, with attached documents showing the quantities the factory says it shipped, and dates. Those emails come at dispatch, weeks before the goods arrive (§4). Today she reads those by hand and re-types the numbers into NetSuite Purchase Orders. This system automates the reading and matching, and stages the proposed NetSuite changes — but it never writes to NetSuite without Paula explicitly approving each change first. That human approval step is permanent by design, not a temporary safeguard.
 
-## 2. Current status (as of 2026-11-18)
+## 2. Current status (as of 2026-11-30)
 
-**Rewritten 2026-11-18.** The previous table dated from 2026-08-11 and still listed intake, review and write-back as not built. Each row points to where the detail lives.
+**Rewritten 2026-11-18.** The previous table dated from 2026-08-11 and still listed intake, review and write-back as not built. Each row points to where the detail lives. **Brought up to date 2026-12-07** against the records of 2026-11-30: the intake row now records Paula's forwarding rule and the 2026-11-30 dry run.
 
 | Piece | Status |
 |---|---|
 | **NetSuite auth** (M2M/JWT, least-privilege role) | **Built.** The role has seven permissions (§6 item 27; `NETSUITE-M2M-SETUP.md` Step 2). The production role exists with Purchase Order at **View** (as reported 2026-10-21) until cutover (§12 item 5). |
-| **Email intake** (`poller.py`, `graph_client.py`) | **Built.** Reads the `shipments@` shared mailbox through Microsoft Graph, using app-only `Mail.Read` scoped to that one mailbox (§3, §6 item 11). It has a content-addressed attachment store, a watermark with overlap, per-message failure isolation and a dry-run mode. It has been run against the live mailbox **by hand** (2026-09-14 and 2026-11-18). `.env` keeps `GRAPH_CLIENT=mock`, and nothing polls on a schedule. |
+| **Email intake** (`poller.py`, `graph_client.py`) | **Built.** Reads the `shipments@` shared mailbox through Microsoft Graph, using app-only `Mail.Read` scoped to that one mailbox (§3, §6 item 11). It has a content-addressed attachment store, a watermark with overlap, per-message failure isolation and a dry-run mode. It has been run against the live mailbox **by hand** (2026-09-14 and 2026-11-18), plus a read-only dry run on 2026-11-30. `.env` keeps `GRAPH_CLIENT=mock`, and nothing polls on a schedule. **Mail reaches the mailbox through Paula's forwarding rule, live since 2026-11-19, and none of it is readable yet.** The rule forwards each email as an item attachment, which the poller cannot fetch. The 2026-11-30 dry run found 91 such forwards, a write-off never to be ingested, beside the 7 September test messages. The rule's forward mode and scope are open (§6 item 11; Deployment Plan §10 decision 9). Until the mode changes, every new forward joins the write-off. **`po_agent.db`'s watermark is still 2026-09-14, so do not run a real poll against it:** it would take in all 91. |
 | **Attachment classification** (`attachment_classifier.py`) | **Built.** Judges what a document is by its content and what format a file is by its signature, never by its name. A file is admitted on per-size content, not document type, and each sheet is judged on its own. Hidden sheets are skipped, and an inspection report is never a data source. Verdicts are stored and replayed, never re-asked (migrations 0011 and 0012). |
 | **Extraction** (`claude_extractor.py`, `document_parsers.py`, `parse_packing_slip.py`) | **Built.** The Anthropic API is the primary path, because every vendor's layout differs. A free deterministic parser handles Inprotex. Validated against five real vendors (§11). |
 | **Carton verification** (`carton_backing.py`) | **Built.** A quantity row counts as shipped only if cartons in the selected documents add up to it. Unbacked rows are removed and named, and losing more than a third of a shipment's lines is escalated. A medium-confidence flag is cleared only when every field is proven from the grid (CLAUDE.md gotchas). |
@@ -32,11 +32,11 @@ Paula (Supply Chain Manager) gets emails from vendors when a shipment goes out, 
 | **Reject reason picker** (§11 decision 4) | **Not built.** It needs a migration adding a reject-reason column. Reject takes a free-text reason today. |
 | **Production cutover** (§12) | **Not started.** One of the eight checklist items is ticked. **Production NetSuite has been read and has never been written to.** |
 
-In short: everything from the mailbox to a NetSuite write is built and has been exercised against Sandbox 2. What remains is running it unattended (hosting), the two unbuilt decisions, and cutover. Cutover starts by re-reading every affected PO from production (§12 item 4), because Sandbox 2's figures are known to disagree with production's (§8 lesson 31).
+In short: everything from the mailbox to a NetSuite write is built and has been exercised against Sandbox 2. What remains is running it unattended (hosting), the two unbuilt decisions, cutover, and changing the forwarding rule's mode so that the mail it delivers can be read (intake row above). Cutover starts by re-reading every affected PO from production (§12 item 4), because Sandbox 2's figures are known to disagree with production's (§8 lesson 31).
 
 ## 3. How email-to-PO matching works
 
-1. **Intake** (`poller.py`, built 2026-09-14) reads new emails via Microsoft Graph API from a **dedicated shared mailbox** (`shipments@`), app-only `Mail.Read` scoped to that one mailbox via RBAC for Applications. **This reverses the 2026-08-10 "direct access to Paula's inbox" decision** — `Mail.Read` is mailbox-level, not folder-level, so that route would have exposed her whole inbox. See §6 item 11.
+1. **Intake** (`poller.py`, built 2026-09-14) reads new emails via Microsoft Graph API from a **dedicated shared mailbox** (`shipments@`), app-only `Mail.Read` scoped to that one mailbox via RBAC for Applications. **This reverses the 2026-08-10 "direct access to Paula's inbox" decision** — `Mail.Read` is mailbox-level, not folder-level, so that route would have exposed her whole inbox. See §6 item 11. Mail reaches it through Paula's forwarding rule, live since 2026-11-19. Its forwards arrive as item attachments, which the poller cannot read, so none has been processable yet (§6 item 11).
 2. **Attachment triage** (`attachment_classifier.py`) looks at every attachment in the email and decides what it is — packing list, invoice, payment request, inspection report, shipping schedule. **Filenames are not trusted for this** — one real vendor's invoice was literally named "...PACKING LIST.pdf." Classification looks at document content instead (does this sheet/page actually break quantities out by size). Only a document whose content breaks quantities out per size gets parsed for shipment data; everything else is set aside. **The type is recorded but does not gate** (2026-09-23): PO 1624's clearance workbook is typed a commercial invoice and holds the only size-level sheets for that PO, so a type check threw them away. Inspection reports stay excluded whatever they contain (Paula's ruling), and within an admitted workbook each sheet is still judged on its own, so an invoice sheet is not read as data.
 3. **Parsing** (`document_parsers.py`, `claude_extractor.py`, `parse_packing_slip.py`) extracts PO number, style, color, size, and quantity from the packing list.
    - If the file is a known, previously-validated format (currently just Inprotex), a fast deterministic parser handles it for free.
@@ -349,6 +349,20 @@ Ranked by how much they matter. Items struck through are resolved, with the reso
 11. **Paula's mailbox access — DECISION CHANGED 2026-08-24. It is a new shared mailbox, not her inbox.** The earlier decision ("direct Graph API access to Paula's own mailbox", 2026-08-10) is **superseded**, and for a reason worth keeping: **Graph's `Mail.Read` application permission is mailbox-level, not folder-level.** There is no way to grant an app-only application access to one folder of a person's mailbox — granting it against Paula's account would expose her entire inbox to the service. Her inbox was therefore **explicitly rejected as the target**.
 
     **What to build instead:** a new shared mailbox (`shipments@`), with app-only `Mail.Read` scoped to just that mailbox via **RBAC for Applications** — the mechanism that makes "this app, this one mailbox" expressible at all. Vendors are redirected there, or Paula forwards into it.
+
+    **How mail arrives: ANSWERED 2026-11-30. Paula's forwarding rule, live since 2026-11-19.** A dry run on 2026-11-30, read-only with nothing stored and the watermark unchanged, found 98 messages:
+    - **7 test messages** (2026-09-09 to 09-14), the ones §6 item 29 describes;
+    - **91 from the rule**, 2026-11-19 to 2026-11-30, about 13 a day.
+
+    **None of the 91 is processable, and they are a write-off: never ingest them.**
+    - **Every one is forwarded as an item attachment.** The original email is attached to Paula's forward, so its files are not attachments of the message the poller reads. Confirmed 2026-11-30 on the newest (`#microsoft.graph.itemAttachment`). The poller treats that type as permanently unfetchable (`graph_client.AttachmentNotFetchable`), so a real poll would record all 91 as unprocessable under migration 0018.
+    - **About a third are shipment-related:** shipping notices, shipment and courier emails, boat and air shipments. The rest are POs and order changes, trims and packaging, payments, and inspection reports.
+    - **`po_agent.db`'s watermark is still 2026-09-14,** so a real (non-dry) poll against it would take in all 91. Do not run one. A dry run is safe.
+    - **Until the rule's mode changes, every new forward joins the write-off.** The hosted poller's first-run boundary is therefore set after the first forward in the corrected mode (Deployment Plan §8.4).
+
+    **Still OPEN: the rule's forward mode and its scope** (Deployment Plan §10, decision 9).
+    - **Mode:** it has to deliver the vendor's files as file attachments, for example as a redirect or an inline forward, not "forward as attachment".
+    - **Scope:** today it forwards far more than shipment mail, including payment correspondence, into a mailbox this tool reads.
 
     **Two different admin roles are involved, which is what makes this a scheduling problem rather than a task:** the app registration and tenant-wide admin consent need **Entra ID** admin rights (Application Administrator or Global Administrator); creating the shared mailbox and the RBAC-for-Applications scope needs **Exchange** admin rights. Confirm both exist, with names attached, before Phase 2 starts — missing admin access has already blocked this project three times (Integration record, then role permissions, twice).
 12. ~~**NEW 2026-08-26 — vendors print colour NAMES; NetSuite stores 3-letter colour CODES. This blocks matching for some vendors entirely.**~~ **RESOLVED 2026-08-26 (change 7).** Kept in full because the correction matters: the original entry said no long-form colour existed *anywhere in the account*. That was too broad. It exists nowhere in the **sandbox colour list** — but it does exist on the **child item record**, and production's colour list `Name` column has it too.

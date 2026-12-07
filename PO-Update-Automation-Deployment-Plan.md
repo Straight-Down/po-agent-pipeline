@@ -101,7 +101,7 @@ The library code (`poller.poll_once`, `extract_pending.extract_pending`, `ingest
 - **The cold-start refusal in `poller.main`.** It prints a menu (`--since` / `--from-beginning` / `--dry-run`) and returns 2. In hosting:
   - the first run reads `PO_AGENT_POLL_SINCE` (new, an ISO timestamp);
   - with no watermark and no such setting, it **logs an ERROR and does nothing**, which is fail-closed, and the alert in §9 picks it up;
-  - it never defaults to the whole mailbox (§8: the mailbox holds seven test messages).
+  - it never defaults to the whole mailbox (§8.4: the mailbox holds seven test messages and Paula's 91 unprocessable forwards).
 - **`print` summaries** (`PollReport.summary()`, `ExtractionReport.summary()`) become `logger.info`.
 - **`logging.basicConfig`** is called only inside the `main()` functions, so the Functions host's logging is not disturbed. Keep it that way.
 - **The review app's start-up line, "Reviewing as …"** does not apply in hosting. The page header's "Reviewing as" comes from `settings.reviewer` today, and comes from the request instead (§4.3).
@@ -476,10 +476,17 @@ For the hosted rehearsal against Sandbox 2 (§9), the approver list is Kiko, set
 ### 8.4 The first hosted poll against production
 
 - The production database has no watermark, so the first run is a cold start.
-- `shipments@` holds the seven test messages, including the seeded "Shipment updates" that mixes three vendors.
-- **Set `PO_AGENT_POLL_SINCE` to the cutover moment,** so they are never ingested as real mail.
-- **DECISION (Kiko):** alternatively, empty the mailbox of test mail before cutover. Doing both is the safest.
-- How vendor mail reaches `shipments@` (vendors redirected, or Paula forwarding) is still open (RUNBOOK §6 item 11). It needs settling before cutover, or the hosted poller has nothing to read.
+- **What `shipments@` holds** (dry run, 2026-11-30; RUNBOOK §6 item 11):
+  - **the seven test messages** of 2026-09-09 to 09-14, including the seeded "Shipment updates" that mixes three vendors;
+  - **91 messages from Paula's forwarding rule,** live since 2026-11-19, about 13 a day, up to the newest on 2026-11-30.
+- **The 91 are a write-off. Never ingest them.**
+  - **Every one arrives as an item attachment:** the original email attached to Paula's forward, not its files. Confirmed on 2026-11-30 (`#microsoft.graph.itemAttachment`). The poller cannot fetch an item attachment's content, so a real poll would record all 91 as unprocessable under migration 0018, with one review-app banner entry each.
+  - **Only about a third are shipment-related.** The rest are POs and order changes, trims and packaging, payments, and inspection reports.
+- **Every message the rule delivers stays unprocessable until its forward mode changes** (decision 9). So the write-off grows with every forward until then. It is not a fixed 91.
+- **Set `PO_AGENT_POLL_SINCE` after BOTH of these:** the cutover moment, and the first forward made in the corrected mode. Then neither the test mail nor the write-off is ever ingested. Verify the boundary with a dry run before the first real poll: no message older than it may be listed.
+- **Locally, the same applies now.** `po_agent.db`'s watermark is still 2026-09-14, so any real (non-dry) poll against it would take in all 91. Do not run one. A dry run is safe.
+- **DECISION (Kiko):** alternatively, empty the mailbox before cutover, of test mail and the write-off alike. Doing both is the safest.
+- **How vendor mail reaches `shipments@`: answered 2026-11-30.** Paula's forwarding rule, live since 2026-11-19. **Still open (decision 9): its forward mode and its scope.** Both need settling before cutover, or the hosted poller has nothing it can read.
 
 ### 8.5 The SQL Server test suite should run in Azure, not from a workstation
 
@@ -657,8 +664,11 @@ The plan is built to need as little as possible here (§3.4). Every Azure resour
 5. **The `pool_pre_ping` reading:** a counter in logs in hosting satisfies the CLAUDE.md condition, and the harness is untouched (§2.5).
 6. **Where the hosted rehearsal's database lives** (§9 step 5).
 7. **Retire the `po_agent.db` defaults,** making `--db` required (§8.3).
-8. **Test mail in `shipments@` at cutover:** `PO_AGENT_POLL_SINCE`, emptying the mailbox, or both (§8.4).
+8. **Old mail in `shipments@` at cutover:** the seven test messages and the write-off of item-attachment forwards. Use `PO_AGENT_POLL_SINCE`, emptying the mailbox, or both (§8.4).
 9. **How vendor mail reaches `shipments@` in production** (RUNBOOK §6 item 11), before cutover.
+   - **Answered 2026-11-30: Paula's forwarding rule,** live since 2026-11-19. It delivered 91 messages by 2026-11-30, about 13 a day.
+   - **Still open: the rule's forward mode.** Today it forwards each email as an attachment, and the poller can read none of them (§8.4). It has to deliver the vendor's files as file attachments. A redirect or an inline forward both should, and a redirect also keeps the vendor's own From address. Confirm the chosen mode with a dry run and one attachment-type check (`#microsoft.graph.fileAttachment`) before relying on it.
+   - **Still open: the rule's scope.** About a third of the 91 are shipment-related. The rest are POs and order changes, trims and packaging, payments and inspection reports. Narrowing the rule cuts model calls on documents the classifier sets aside anyway. It also keeps finance correspondence, such as payment threads, out of a mailbox the tool reads.
 10. **Clearing the two operator-only banners, before hosting:** the unrecorded-writes banner and the unprocessable-message banner, decided together (§2.4).
     - (A) Signed-in clear actions in the review app (recommended).
     - (B) Banners addressed explicitly, so the approver knows which part is hers, with clearing staying an operator action through a sanctioned route to production.

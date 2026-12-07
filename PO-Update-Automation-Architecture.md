@@ -82,7 +82,7 @@ The polling job is built. The timer trigger that would run it unattended is not,
 **Intake service**
 **The intake reads a dedicated shared mailbox, `shipments@`, never Paula's own** (corrected 2026-11-18; decided 2026-08-24, built and closed with Phase 2 on 2026-09-14).
 - **How it is scoped.** An Entra ID app holds Microsoft Graph `Mail.Read` (app-only), scoped to that one mailbox by **RBAC for Applications**. The scoping is observed, not asserted: `scripts/probe_graph_auth.py` reads `shipments@` and is refused (`403 ErrorAccessDenied`) on a second mailbox.
-- **How mail reaches it.** Vendors are redirected there, or Paula forwards into it (`RUNBOOK.md` §6 item 11). The mail it holds today is historical forwards, used for testing.
+- **How mail reaches it.** Paula's forwarding rule, live since 2026-11-19 (`RUNBOOK.md` §6 item 11). Its forwards arrive as item attachments (forwarded emails, not files), which the poller cannot read. So the 91 it had delivered by 2026-11-30 are a write-off, and the rule's forward mode and scope are still open. The mailbox also holds seven historical test forwards from September.
 - **The code.** `poller.py` and `graph_client.py`.
 - **Superseded:** "direct app-only access to her own mailbox" (Paula, 2026-08-10). Graph's `Mail.Read` application permission is mailbox-level, not folder-level, so that would have exposed her whole inbox to the service. Her willingness to allow it did not make it the right scope (§7; `RUNBOOK.md` §6 item 11).
 

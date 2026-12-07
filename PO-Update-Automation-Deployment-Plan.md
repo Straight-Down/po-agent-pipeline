@@ -1,6 +1,6 @@
 # PO Update Automation — Deployment Plan (hosting)
 
-**Status:** PLAN ONLY (2026-11-18; spike results, the measured HTTP limit and the long-Approve decision added 2026-11-30; CHECK item 12 answered for warm instances, and how the write is triggered decided, 2026-12-07). Nothing here is built or provisioned. The one exception is the throwaway §9 step 1 spike app, `func-po-agent-spike`. Its SQL probe is finished, and the test database password was removed from its settings on 2026-11-30. Its HTTP-limit measurement is finished too (§6.2), and so is its background-work measurement (§10, CHECK item 12). It is kept for the open spike questions in §9 step 1: Easy Auth on Flex, a timer beside the HTTP app, and temporary storage. Delete it once those are answered. It covers moving the PO Agent from hand-started commands on Kiko's laptop to an Azure Function App. Read `RUNBOOK.md` §2 (what is built), §11 ("Not started: production cutover") and §12 (the cutover checklist) first: this plan serves them, and does not replace them.
+**Status:** PLAN ONLY (2026-11-18; spike results, the measured HTTP limit and the long-Approve decision added 2026-11-30; CHECK item 12 answered for warm instances, how the write is triggered, and the rehearsal database (decision 6) decided, 2026-12-07). **Built:** the five portability items in §2 (2026-12-07, behind settings). **Provisioned but not configured (Kiko, 2026-12-07):** `log-po-agent-prod`, the storage account, `kv-po-agent-prod` and `func-po-agent-prod`, in `PO-Agent-Prod`. Nothing else here is built or provisioned. The one exception is the throwaway §9 step 1 spike app, `func-po-agent-spike`. Its SQL probe is finished, and the test database password was removed from its settings on 2026-11-30. Its HTTP-limit measurement is finished too (§6.2), and so is its background-work measurement (§10, CHECK item 12). It is kept for the open spike questions in §9 step 1: Easy Auth on Flex, a timer beside the HTTP app, and temporary storage. Delete it once those are answered. It covers moving the PO Agent from hand-started commands on Kiko's laptop to an Azure Function App. Read `RUNBOOK.md` §2 (what is built), §11 ("Not started: production cutover") and §12 (the cutover checklist) first: this plan serves them, and does not replace them.
 
 **Target shape (given):** one Azure Function App on the **Flex Consumption** plan, hosting:
 - the **poller**, plus the extraction that follows it, on a **timer trigger**;
@@ -170,6 +170,7 @@ The library code (`poller.poll_once`, `extract_pending.extract_pending`, `ingest
   - **Production uses a contained database user with a password,** the same pattern as the test database's `po_agent_test_runner`. Its connection string goes in Function App configuration as `PO_AGENT_DB_URL`, through a Key Vault reference (§3).
     - *Changed 2026-11-18:* this said to use the Function App's managed identity (an Entra user created from the external provider, with `Authentication=ActiveDirectoryMsi`). That needs the SQL server to have an Entra admin set, which is an Entra and RBAC-adjacent step beyond Contributor. A contained SQL user needs neither.
   - **The production database needs its own contained user.** Contained users belong to one database, and the repo records one only in the test database (RUNBOOK §8 lesson 25). **Never point production at the test user.**
+    - **The rehearsal database, `sqldb-po-agent-rehearsal` (decision 6), needs its own too,** created the same way and with the same data-only rights. Never reuse the production user or the test runner there: a user that works in two databases is how one connection string ends up reaching the wrong one.
     - It is created by connecting as the server admin login (`poagentadmin`, RUNBOOK §8 lesson 25). That is a SQL-level action, not an Azure permission, so it needs nothing from IT.
     - **CHECK:** that the admin credential is to hand. Lesson 25 records it was once in `.env`, which now holds only the test runner's. A Contributor can also reset the server admin password in the portal.
     - **CHECK:** whether a contained user already exists in `sqldb-po-agent`.
@@ -235,7 +236,7 @@ The library code (`poller.poll_once`, `extract_pending.extract_pending`, `ingest
 | `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_CONFIG_DIR` | `claude_extractor.credentials_available` | Not set | Alternatives to the API key. Unused here. |
 | `PO_AGENT_DB_URL` | `review_app/__main__`, `migrations/env.py` | **Key Vault reference** | `mssql+pyodbc://` to `sqldb-po-agent` as the production contained user, password included (§2.5). That is why it is a secret. It is deliberately unset in `.env` today (RUNBOOK §12 item 3), and this is where §12 item 3 is discharged. |
 | `PO_AGENT_ALLOW_PRODUCTION_WRITES` | `write_path` | **Unset until §12 item 5**, then the production account id | Leaving it unset keeps every production write refused in code. |
-| `PO_AGENT_UNRECORDED_WRITES` | `config`, used by `write_path` and the review app | **Key Vault reference:** a SAS URL for the unrecorded-writes container (§5) | One setting read by both, in one app. That is RUNBOOK §11's "the writer and the review app must see the same file", satisfied structurally. |
+| `PO_AGENT_UNRECORDED_WRITES` | `config`, used by `write_path` and the review app | **Key Vault reference:** the unrecorded-writes **blob's** URL (`https://<account>.blob.core.windows.net/unrecorded-writes/unrecorded-writes.jsonl`) with the container's SAS appended (§5). *Corrected 2026-12-07:* this said the container's URL. `config` opens the setting as one blob (`BlobClient.from_blob_url`), so a container URL names no blob and every append fails. | One setting read by both, in one app. That is RUNBOOK §11's "the writer and the review app must see the same file", satisfied structurally. |
 | `PO_AGENT_REVIEWER` | `review_app.settings` | **Must NOT be set** | Replaced by §4. The hosted app refuses to start if it is set (§4.4), so a leftover cannot silently name the reviewer. |
 | `PO_AGENT_TEST_DB_URL` | `dialect_target` | **Never set in hosting** | The harness drops every table on whatever it names. |
 | `PO_AGENT_MIGRATE_CONFIRM` | `migrations/env.py` | **Never set in hosting** | Migrations are run by hand (§8). |
@@ -275,7 +276,7 @@ These are set by the platform or the deployment:
 | Key Vault secrets | A vault **access policy** for the app's system-assigned identity (get secrets) | Kiko (Contributor) |
 | Host storage (`AzureWebJobsStorage`, timer lock) | The storage account's **connection string** | Kiko (Contributor can list keys) |
 | Attachments container | A **container-scoped SAS** issued under a stored access policy, so it can be revoked without rotating the account key. Read, write, create; no delete | Kiko |
-| Unrecorded-writes container | A **container-scoped SAS** under its own stored access policy. Add, create, write and read; no delete, so the app can append but not erase | Kiko |
+| Unrecorded-writes container | A **container-scoped SAS** under its own stored access policy. **Add, create and read; no write, no delete**, so the app can append but can neither overwrite nor erase. *Corrected 2026-12-07:* this listed write. The code does not need it (an append needs add; the first-use create needs create), and write would let whoever holds the SAS replace the record. The blob is created by the app on first use, as an append blob: do not create it by hand | Kiko |
 | Azure SQL | The production **contained database user** (§2.5), data rights only | Kiko, as server admin (SQL-level, not Azure) |
 | NetSuite, Graph | Their existing certificate credentials, loaded from Key Vault | No change |
 
@@ -362,7 +363,7 @@ For the hosted rehearsal against Sandbox 2 (§9), the approver list is Kiko, set
 - **The existing last resort stays.** If the append also fails, `write_path` logs the entry in full at CRITICAL. In hosting that line lands in Application Insights, so **an alert on it is part of this plan** (§9). It is the only record in that case.
 - **Protect the blob:**
   - turn on soft delete and versioning on its container;
-  - give the app a SAS scoped to that container only, with add, create, write and read, but no delete (§3.4);
+  - give the app a SAS scoped to that container only, with add, create and read, but no write and no delete (§3.4; corrected 2026-12-07, it listed write);
   - "clear it by archiving" (RUNBOOK §9) becomes copy-then-reset, done by hand, unless decision 10 moves clearing into the review app (§2.4).
 
 **CHECK IN PORTAL:** whether the storage account should be separate from the Function App's host storage. Recommendation: one account is acceptable, with separate containers and separate permissions.
@@ -652,7 +653,7 @@ For the hosted rehearsal against Sandbox 2 (§9), the approver list is Kiko, set
    - a SAS or the SQL password approaching its expiry or rotation date (§3.4). An expired SAS stops intake or the unrecorded-writes record outright.
 5. **Hosted rehearsal on Sandbox 2:**
    - NetSuite settings point at `1321665-sb2`;
-   - **a separate rehearsal database**, never `sqldb-po-agent`, which stays ring-fenced (RUNBOOK §5). **DECISION (Kiko):** a third Basic database for staging, dropped after cutover (recommended), or rehearse in `sqldb-po-agent` and rebuild it empty before cutover;
+   - **a separate rehearsal database, `sqldb-po-agent-rehearsal`** (decision 6, decided 2026-12-07): Basic tier, on `sql-po-agent-prod`, with its own contained user (§2.5). It is permanent: after cutover it stays as the staging environment for testing changes before they reach production. Never `sqldb-po-agent`, which stays ring-fenced (RUNBOOK §5), and never `sqldb-po-agent-test`;
    - the real mailbox, read-only;
    - Kiko as the only approver;
    - approve one PO end to end, and read the result page and the Sandbox 2 system note;
@@ -755,7 +756,10 @@ The plan is built to need as little as possible here (§3.4). Every Azure resour
 3. **Whether anyone besides Paula needs to see the queue in production,** and therefore whether a view-only role is built (§4.2).
 4. **One always-ready instance for the HTTP group,** or accept cold starts (§2.2).
 5. **The `pool_pre_ping` reading:** a counter in logs in hosting satisfies the CLAUDE.md condition, and the harness is untouched (§2.5).
-6. **Where the hosted rehearsal's database lives** (§9 step 5).
+6. ~~**Where the hosted rehearsal's database lives** (§9 step 5).~~ **DECIDED 2026-12-07 (Kiko): its own database, `sqldb-po-agent-rehearsal`, Basic tier, on the same server.**
+   - **Not `sqldb-po-agent`:** rehearsal proposals would contaminate the real record. This also retires the alternative of rehearsing there and rebuilding it empty.
+   - **Not `sqldb-po-agent-test`:** the harness drops every table in the database it names.
+   - **It is permanent, not dropped after cutover.** After cutover it becomes the **staging environment**: where a change is tested, hosted, before it reaches production. This replaces the plan's earlier recommendation, "dropped after cutover".
 7. **Retire the `po_agent.db` defaults,** making `--db` required (§8.3).
 8. **Old mail in `shipments@` at cutover:** the seven test messages and the write-off of item-attachment forwards. Use `PO_AGENT_POLL_SINCE`, emptying the mailbox, or both (§8.4).
 9. **How vendor mail reaches `shipments@` in production** (RUNBOOK §6 item 11), before cutover.

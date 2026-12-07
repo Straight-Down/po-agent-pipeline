@@ -410,6 +410,24 @@ For the hosted rehearsal against Sandbox 2 (§9), the approver list is Kiko, set
   - the result page is rebuilt from `write_attempts` and the audit log, with "send again" and every existing outcome;
   - no new line state.
 - **This confirms the write path's safety design; it does not change it.** The idempotency key, the re-read before writing, `write_attempts` and ALREADY_PRESENT all exist because a write can land while the caller never learns of it. The spike observed that shape directly: eleven invocations ran to the end, and for six of them the caller got a 504 or nothing. **That is now observed behaviour on this platform, not a precaution.** What the spike does not show is that a *second* run is safe: the safety design was built for one writer, and running the write apart from the request adds the cases below.
+- **Progress, 2026-12-07 (Kiko): steps 2 and 3 are built, locally. The hosting layer is not.**
+  - **The request side, step 2,** in `review_app/` (bullets below):
+    - Approve records the verdicts and an UNCLAIMED request in one transaction, and hands the request to an injected dispatcher;
+    - the status endpoint, `/po/{id}/status`;
+    - the polling result page, with its five-minute bound;
+    - "in progress" and "not started" kept apart, with "send again" and "leave as they are" suppressed while a write runs;
+    - the lost-Approve redirect;
+    - send-again re-dispatching an open request, or after FAILED opening a new one.
+  - **The write execution path, step 3:**
+    - **`write_worker.py`** runs each request in a thread (`dispatch`). It takes the claim with the conditional UPDATE, runs `write_po_batch` under it (each attempt names the request), renews the claim while the write runs, and finishes fenced on its token.
+    - **The sweeper** (`sweep_once`, every minute) hands on lost dispatches and expired claims, up to three claims in all. At the cap it finishes the request FAILED, at ERROR.
+    - **`write_requests.py`** holds every statement, each judged by the database's clock.
+    - **`serve_review.py`** runs the review app locally with the dispatcher and the sweeper wired in.
+  - **The import rule moved as the last bullet below predicted.** `review_app` calls no write function at all, and the scan now permits it nothing from the write side, `write_worker` included.
+  - **Hosting still needs:**
+    - the same wiring in `function_app.py`: the dispatcher in the HTTP app;
+    - the sweeper on a timer, the existing hourly poll's or its own, since a Function App has no long-lived process to run `start_sweeper` in;
+    - checking that a thread started by an HTTP invocation behaves on Flex as the spike's did.
 - **What building it needs** (§9 step 2):
   - **A status endpoint.** It is read-only, rebuilt from the same records as `/po/{id}/result`, answers in a second or two, and sits behind the same sign-in as every other route (§4).
   - **Polling in the result page.** It keeps the existing progress messages at 20 s and 75 s, now driven by the polls (`review_app/templates/base.html`). A lost poll costs nothing, because the next poll asks again.
@@ -440,7 +458,7 @@ For the hosted rehearsal against Sandbox 2 (§9), the approver list is Kiko, set
       - A takeover after a write that DID land is covered by the write path's re-read and ALREADY_PRESENT.
     - **That recovery is now load-bearing, not a backstop.** How long untracked work survives once instances scale in is still open (CHECK item 12). So killing a write mid-flight is an expected event on this mechanism, not an edge case.
       - The sweeper that re-dispatches expired claims (the `po_writes` rules) has to be built with step 3, not after it.
-      - The claim's expiry must stay longer than the longest write.
+      - The claim must outlive the longest write. It is renewed while the write runs, so the TTL itself is short: 5 minutes, renewed every 30 seconds (Kiko, 2026-12-07). A live write's claim lapses only after ten consecutive renewal failures, and a killed write is recovered within about 5 minutes.
     - **Supersedes** the earlier expectation here: a second, tracked invocation, with Approve enqueueing the PO for a queue-triggered function. That remains the fallback if the recovery path proves insufficient in the hosted rehearsal (§9 step 5).
     - **What the spike did and did not show.**
       - It showed that work started before a response runs on after it, on a warm instance, for 60 s.

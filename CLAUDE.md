@@ -197,14 +197,21 @@ heavily than the code it can read. Known drift, last reviewed 2026-11-18:
   `estimate_pre_existing_receipts.py`), alembic migrations 0001-0019 (0019,
   of 2026-11-30, is head as of 2026-11-30: the `po_writes` table, the Approve
   rework's write-started marker and expiring per-PO claim, with its link from
-  `write_attempts.po_write_id`; no code uses either yet), and ten test modules. Since Phase 2
+  `write_attempts.po_write_id`; used since 2026-12-07 by the Approve rework below),
+  and eleven test modules. Since Phase 2
   closed on 2026-09-14 it also has the mailbox intake:
   `graph_client.py` (a four-method Graph interface with a mock and a real
   client), `poller.py` (the polling job and the content-addressed attachment
   store) and `extract_pending.py` (the ingest -> extraction driver, a separate
   command by design). Since 2026-09-30, `review_app/`: the Phase 3 review UI
-  v1 (local FastAPI, 127.0.0.1, no auth; since 2026-11-02 Approve writes to
-  NetSuite through `write_po_batch` and shows a result page).
+  v1 (local FastAPI, 127.0.0.1, no auth; from 2026-11-02 Approve wrote to
+  NetSuite through `write_po_batch` while she waited; since 2026-12-07 Approve
+  records an unclaimed write request and returns at once, and the result page
+  polls `/po/{id}/status`). Since 2026-12-07, the write runs apart from the
+  request: `write_requests.py` (the `po_writes` rules as SQL, every "now" the
+  database's clock), `write_worker.py` (claim, write, renew, finish; the thread
+  dispatcher; the sweeper) and `serve_review.py` (runs the review app WITH writes
+  and the sweeper; `python -m review_app` alone has no dispatcher, so no Approve).
   Since 2026-11-02, `write_path.py` (`write_po_batch`: one PO's approved
   quantities in one PATCH, re-read before and after, refusals returned, an
   attempt row per line; `write_approved_quantity` is its per-line fallback) and
@@ -527,8 +534,9 @@ not as history - a rule without its failure mode gets rationalised away.
   lesson 31). Sandbox reads PO 1624 lines 5/6 as 44/44 and 22/22; production
   reads 44/52 and 22/23. The tool's 52 and 23 are right, and would have scored
   as false positives against the stale copy.
-- **The review app reaches NetSuite through ONE function and nothing else**
-  (narrowed 2026-11-02, RUNBOOK §11 Phase 4 decision 2): `from write_path import
+- **The review app reaches NetSuite through NOTHING** (narrowed to one
+  function on 2026-11-02, and to none on 2026-12-07; the history follows). It was
+  allowed, from 2026-11-02 to 2026-12-07 (RUNBOOK §11 Phase 4 decision 2): `from write_path import
   write_po_batch`, under that name, called without `client=`. Never
   `netsuite_client`, `matcher` or `ingest`, never `import write_path`, never a
   second name -- the per-line `write_approved_quantity` included, which is the
@@ -536,14 +544,55 @@ not as history - a rule without its failure mode gets rationalised away.
   the import, the call's keywords AND the function's signature, checks a fresh
   interpreter's `sys.modules`, and self-tests its scanner against eleven widenings.
   Widening any of that is a decision: change `PERMITTED_*` in the test on purpose,
-  never delete the test to make room. Wired 2026-11-02: Approve records the
-  verdicts, then calls `write_po_batch(engine, shipment_po_id)` while she waits.
-- **No test may reach live NetSuite through the review app.** Approve calls
-  `write_po_batch` without a client (it may not pass one), and the default client
-  is built from `.env` -- the sandbox. `conftest.py` and `test_review_app.py`
+  never delete the test to make room. **Since 2026-12-07 (the Approve rework,
+  Deployment Plan §6.2) the package uses not even that one function,** and the
+  scan permits it nothing from the write side, `write_worker` included: Approve
+  records the verdicts and an UNCLAIMED write request in ONE transaction, hands the
+  request to a `dispatch` callable that `create_app` is GIVEN, and returns the
+  result page without waiting. The dispatcher (`write_worker.dispatch`, a thread)
+  is wired in `serve_review.py`, outside the package. With no dispatcher, Approve
+  and "send again" refuse before recording anything: never open a request nothing
+  will run.
+- **No test may reach live NetSuite through the review app.** The write's default
+  client is built from `.env` -- the sandbox. `conftest.py` and `test_review_app.py`
   install a stand-in with no config, which the write path refuses before sending
   anything; a test that wants writes installs a fake with `World.netsuite` and
-  `_World` restores the stand-in. Never remove that stand-in to "simplify".
+  `_World` restores the stand-in. Never remove that stand-in to "simplify". Tests
+  get their writes from `test_review_app.inline_worker`: the REAL worker
+  (`write_worker.run_request`), run inside the dispatch call through `guarded`.
+- **A line with no attempt reads by its write request, never by itself alone**
+  (2026-12-07, `review_app/data.write_results` and `write_status`). While a request
+  runs or will be started again it is "being sent"; once it stopped at the cap,
+  "not confirmed: the update stopped"; with a lost dispatch or no request, "not
+  sent yet". Reading "no attempt row" as "not sent yet" is what made a running
+  write look like one that never started -- the double-write the marker exists to
+  prevent, because "send again" was offered for it. "Not started" never wears the
+  look, wording or progress messages of "in progress", and
+  `test_never_started_does_not_look_in_progress` pins that.
+- **Every "now" in a claim rule is the DATABASE's clock, inside the statement**
+  (Kiko, 2026-12-07; `write_requests.utc_now`: `SYSUTCDATETIME()` on SQL Server,
+  `datetime('now')` on SQLite). Never compare two timestamps in Python for a
+  claim, an expiry, the dispatch threshold or a finish -- not `datetime.utcnow()`,
+  not the app's injectable `now`: workers on different instances disagree with
+  each other, and all agree with the database. Never use `func.now()` /
+  `CURRENT_TIMESTAMP` either: on SQL Server that is the server's LOCAL time.
+  `test_write_worker.test_no_statement_carries_an_application_timestamp`
+  compiles every statement for both engines and fails on a datetime parameter.
+  Tests move time by setting stored timestamps to `utc_now(offset)`, never by an
+  application clock. A new statement on `po_writes` belongs in `write_requests`.
+- **Three claims in all, then FAILED -- never retried automatically** (Kiko,
+  2026-12-07): the first claim plus two takeovers (`write_requests.MAX_CLAIMS`).
+  The sweeper finishes a request expired at the cap FAILED and logs it at ERROR;
+  the page says it was attempted three times, has stopped, and nothing more will
+  happen automatically. Only a person's "send again" follows, and it opens a NEW
+  request. A request at the cap whose last claim is still LIVE is left alone: its
+  worker may still be writing.
+- **Alembic's `env.py` disables every logger that already exists**
+  (`logging.config.fileConfig`, whose default is `disable_existing_loggers=True`).
+  So in one test run, after any migration test, a module's logger is silent: a
+  test that asserts an ERROR was logged must re-enable the logger it captures
+  (`test_write_worker.capture_errors`), or it fails for a reason that is not the
+  code's. Three worker tests passed alone and failed in the full run until it did.
 - **The write path sends `quantity` and nothing else** (2026-11-02). No date
   field, `expectedReceiptDate` included; `custcol_sd_fg_excluderepspark` never.
   `write_path._assert_quantity_only` raises before sending otherwise. It

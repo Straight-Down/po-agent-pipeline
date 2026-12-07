@@ -1,4 +1,7 @@
-"""Run the review app locally: `python -m review_app --db <url> --blob-root <dir>`."""
+"""Run the review app locally, VIEW ONLY: `python -m review_app --db <url> --blob-root <dir>`.
+
+This package may import nothing that writes, so it starts with no dispatcher:
+pages, and no Approve. To review with writes, run `serve_review.py` instead."""
 
 from __future__ import annotations
 
@@ -35,6 +38,10 @@ def main(argv=None) -> int:
     from review_app.app import create_app
 
     print(f"Reviewing as {settings.reviewer} -- http://127.0.0.1:{args.port}/")
+    # No dispatcher: this package may not import the write side. Approve refuses
+    # before recording; `serve_review.py` is the entry point with writes.
+    print("View only: Approving is switched off here. To approve, run serve_review.py "
+          "instead, which starts the write worker and the sweeper.")
     # 127.0.0.1 only: no auth exists, so this must never listen on the network.
     uvicorn.run(create_app(settings), host="127.0.0.1", port=args.port)
     return 0

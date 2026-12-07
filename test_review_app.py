@@ -26,8 +26,8 @@ from sqlalchemy import select
 
 import dialect_target as dt_target
 import schema as sc
-from schema import (audit_log, message_attachments, proposed_changes, shipment_pos,
-                    write_attempts)
+from schema import (audit_log, message_attachments, po_writes, proposed_changes,
+                    shipment_pos, write_attempts)
 
 HERE = Path(__file__).resolve().parent
 #: UTC, stored naive -- the database's convention (`ingest._utcnow`).
@@ -43,6 +43,52 @@ NO_LIVE_NETSUITE = SimpleNamespace(config=None)
 import write_path as _write_path  # noqa: E402
 
 _write_path._live = NO_LIVE_NETSUITE
+
+#: `World.client`'s default: an inline worker (below).
+INLINE = object()
+
+
+def inline_worker(engine):
+    """
+    The REAL worker (`write_worker.run_request`: claim, write, renew, finish), run
+    inside the dispatch call instead of in a thread -- so by the time Approve
+    redirects, the outcome is on record: a worker that finished before the first
+    poll. The thread itself (`write_worker.dispatch`) is tested in
+    `test_write_worker`.
+    """
+    def dispatch(request) -> None:
+        # Through `guarded`, never directly: a recording failure the write path
+        # swallows (a dropped SQL Server link) must surface in the test (CLAUDE.md).
+        import write_worker
+        from test_write_path import guarded
+
+        guarded(write_worker.run_request, engine, request.id)
+    return dispatch
+
+
+def run_worker(engine, request_id) -> str:
+    """Run one queued request's worker now, as the dispatched thread would."""
+    import write_worker
+    from test_write_path import guarded
+
+    return guarded(write_worker.run_request, engine, request_id)
+
+
+def age_request(engine, shipment_po_id, *, started=None, claimed=None, expires=None,
+                **values) -> None:
+    """Move a PO's open request through time WITHOUT an application clock: each
+    timestamp is set to the DATABASE's now plus an offset in seconds, the same clock
+    every claim and status reads (Kiko, 2026-12-07)."""
+    from write_requests import utc_now
+
+    for column, offset in (("started_at", started), ("claimed_at", claimed),
+                           ("claim_expires_at", expires)):
+        if offset is not None:
+            values[column] = utc_now(offset)
+    with engine.begin() as conn:
+        conn.execute(po_writes.update()
+                     .where(po_writes.c.shipment_po_id == shipment_po_id)
+                     .where(po_writes.c.finished_at.is_(None)).values(**values))
 
 
 def check(ok: bool, name: str, detail: str = "") -> bool:
@@ -143,14 +189,27 @@ class World:
                                 ).mappings().all()
         return {r["src_size_text"]: dict(r) for r in rows}
 
-    def client(self, unrecorded_writes=None) -> TestClient:
+    def client(self, unrecorded_writes=None, dispatch=INLINE, now=NOW) -> TestClient:
+        """The app over this world. `dispatch` defaults to `inline_worker`, which
+        runs the write before Approve's redirect -- "the worker finished before the
+        first poll" -- so a test of what a write DID reads the outcome straight
+        away. A test of the request itself passes its own, or None."""
         from review_app.app import create_app
         from review_app.settings import Settings
 
         settings = Settings(db_url="unused", blob_root=self.tmp, reviewer=REVIEWER,
                             unrecorded_writes=unrecorded_writes)
-        self.app = create_app(settings, engine=self.engine, now=lambda: NOW)
+        if dispatch is INLINE:
+            dispatch = inline_worker(self.engine)
+        self.app = create_app(settings, engine=self.engine, now=lambda: now,
+                              dispatch=dispatch)
         return TestClient(self.app)
+
+    def requests(self, key: str) -> list:
+        with self.engine.connect() as conn:
+            return [dict(r) for r in conn.execute(
+                select(po_writes).where(po_writes.c.shipment_po_id == self.po_id(key))
+                .order_by(po_writes.c.started_at, po_writes.c.claim_count)).mappings()]
 
     def netsuite(self, key: str, internal_id: str = "8489541", line_overrides=None):
         """A fake NetSuite holding this PO's matched lines as the database last saw
@@ -334,7 +393,7 @@ def test_a_flagged_line_that_already_matches_is_still_approved() -> None:
               and "change in NetSuite" not in html and "changes in NetSuite" not in html,
               "its button does not count it as a change: NetSuite already holds 5",
               re.search(r'<button type="submit"[^>]*>([^<]+)<', html).group(1))
-        check("Approving updates NetSuite straight away" not in html
+        check("starts updating NetSuite straight away" not in html
               and "nothing changes and nothing is sent" in " ".join(main_text(html).split()),
               "and the copy says nothing changes and nothing is sent")
         c.post(f"/po/{w.po_id('1900')}/approve", data=w.form(c, "1900"))
@@ -595,7 +654,7 @@ def test_the_result_page_keeps_each_outcome_apart() -> None:
     write_path._live = client_for(ns)
     try:
         app = create_app(Settings(db_url="unused", blob_root=Path(td.name), reviewer=REVIEWER),
-                         engine=engine, now=lambda: NOW)
+                         engine=engine, now=lambda: NOW, dispatch=inline_worker(engine))
         c = TestClient(app)
         c.post(f"/po/{po}/write", data={"csrf_token": app.state.csrf})
         groups = sections(c.get(f"/po/{po}/result").text)
@@ -623,20 +682,343 @@ def test_the_result_page_keeps_each_outcome_apart() -> None:
 def test_the_page_says_it_is_working_while_netsuite_is_updated() -> None:
     section("Approve says what it does now, and the page never looks frozen")
     with _World() as w:
-        html = w.client().get(f"/po/{w.po_id('1662')}").text
+        w.netsuite("1662")
+        queued: list = []
+        c = w.client(dispatch=queued.append)
+        html = c.get(f"/po/{w.po_id('1662')}").text
         main = main_text(html)
         check("Nothing changes in NetSuite yet" not in html
-              and "Approving updates NetSuite straight away." in main
+              and "Approving saves your decision and starts updating NetSuite straight away." in main
               and "the quantity the factory says it shipped" in main,
               "the copy says Approve changes NetSuite, and what the numbers are")
         check("no undo button" in main and "previous quantity" in main,
               "and how a change is reversed")
-        check("data-writes" in html and 'class="working"' in html
-              and "This usually takes about ten seconds" in html
-              and "Still waiting for NetSuite" in html
-              and "taking much longer than usual" in html,
-              "the form shows progress, then says more when NetSuite runs long")
-        check("<noscript>" in html, "and says the same without scripts")
+        check("data-writes" in html and "several minutes when NetSuite is slow" not in html,
+              "the Approve form no longer asks her to wait for NetSuite: it answers at once")
+        c.post(f"/po/{w.po_id('1662')}/approve", data=w.form(c, "1662"))
+        page = c.get(f"/po/{w.po_id('1662')}/result").text
+        check('data-write-status="in_progress"' in page
+              and f'data-status-url="/po/{w.po_id("1662")}/status"' in page
+              and 'data-poll-limit="300"' in page,
+              "the result page of a write in progress polls its status, for at most 5 minutes")
+        check("This usually takes about ten seconds" in page
+              and "NetSuite is slower than usual right now" in page
+              and "taking much longer than usual" in page
+              and "has stopped checking" in page,
+              "it says more as the write runs long, and says when it stops checking")
+        check("<noscript>" in page and "Reload this page" in page,
+              "and without scripts it says to reload")
+
+
+def _approved_and_queued(w, key="1662"):
+    """Approve `key` with a dispatcher that only queues: the request is recorded,
+    UNCLAIMED, and nothing runs. Returns the client, the queue and the response."""
+    w.netsuite(key)
+    queued: list = []
+    c = w.client(dispatch=queued.append)
+    r = c.post(f"/po/{w.po_id(key)}/approve", data=w.form(c, key), follow_redirects=False)
+    return c, queued, r
+
+
+def test_approve_answers_at_once_and_records_the_request() -> None:
+    section("Approve: verdicts and an UNCLAIMED request together, then the result page at once")
+    with _World() as w:
+        c, queued, r = _approved_and_queued(w)
+        po = w.po_id("1662")
+        check(r.status_code == 303 and r.headers["location"] == f"/po/{po}/result",
+              "Approve redirects to the result page", r.headers.get("location", ""))
+        check(w.fake.patches() == [],
+              "and has sent NOTHING to NetSuite: the write is not run in the request")
+        lines = w.lines("1662")
+        check(lines["S"]["state"] == lines["M"]["state"] == "APPROVED"
+              and lines["S"]["verdict_by"] == REVIEWER,
+              "the verdicts are recorded")
+        reqs = w.requests("1662")
+        check(len(queued) == 1 and len(reqs) == 1 and reqs[0]["id"] == queued[0].id,
+              "one request, handed to the dispatcher once", f"queued={len(queued)} rows={len(reqs)}")
+        row = reqs[0]
+        check(row["finished_at"] is None and row["claim_count"] == 0
+              and row["claim_token"] is None and row["claimed_at"] is None
+              and row["started_by"] == REVIEWER and row["started_at"] is not None,
+              "the request is open and UNCLAIMED: claimed_at NULL is 'no worker has it yet' "
+              "(Kiko, 2026-12-07)", f"count={row['claim_count']}")
+
+        status = c.get(f"/po/{po}/status")
+        body = status.json()
+        check(status.status_code == 200 and body["state"] == "in_progress" and body["polling"]
+              and body["message"] == "Starting the update to NetSuite."
+              and status.headers.get("cache-control") == "no-store",
+              "the status says it is starting: in progress, polling, uncached", status.text[:120])
+        groups = sections(c.get(f"/po/{po}/result").text)
+        sending = groups.get("Being sent to NetSuite now", "")
+        check("line 18: 8 → 9" in sending and "line 19: 45 → 50" in sending
+              and "Approved, not sent to NetSuite yet" not in groups,
+              "its lines read 'being sent', never 'not sent yet'", str(list(groups)))
+        check("Send the unwritten lines again" not in groups
+              and "Leave the unwritten lines as they are" not in groups,
+              "and neither 'send again' nor 'leave as they are' is offered while it runs")
+
+        # The same click again (a lost response, a double press): the result page,
+        # and nothing recorded or dispatched twice.
+        form = {"csrf_token": w.app.state.csrf,
+                "fingerprint": "stale-fingerprint-of-the-page-before-approving"}
+        again = c.post(f"/po/{po}/approve", data=form, follow_redirects=False)
+        check(again.status_code == 303 and again.headers["location"] == f"/po/{po}/result"
+              and len(queued) == 1 and len(w.requests("1662")) == 1,
+              "a repeated Approve leads to the result page, not a second approval")
+        r = c.post(f"/po/{po}/write", data={"csrf_token": w.app.state.csrf})
+        check(r.status_code == 409 and "already being updated" in main_text(r.text)
+              and len(queued) == 1,
+              "'send again' while it starts is refused, and nothing is dispatched")
+        r = c.post(f"/po/{po}/give-up", data={"csrf_token": w.app.state.csrf})
+        check(r.status_code == 409 and w.lines("1662")["S"]["state"] == "APPROVED",
+              "and so is 'leave as they are': a worker is about to pick it up")
+
+        # The worker picks it up: claims, writes, finishes.
+        check(run_worker(w.engine, queued[0].id) == "completed", "the worker completes it")
+        row = w.requests("1662")[0]
+        check(row["finish_reason"] == "COMPLETED" and row["claim_count"] == 1
+              and row["claimed_at"] is not None and row["finished_at"] is not None,
+              "the request is claimed once, by the worker, and finished COMPLETED")
+        with w.engine.connect() as conn:
+            linked = conn.execute(select(write_attempts.c.po_write_id)).scalars().all()
+        check(linked and set(linked) == {row["id"]},
+              "every attempt the worker recorded names its request (write_attempts.po_write_id)",
+              str(set(linked)))
+        check(c.get(f"/po/{po}/status").json()["state"] == "done", "the status is now done")
+        page = c.get(f"/po/{po}/result").text
+        check('data-write-status="done"' in page and 'data-status-url="' not in page
+              and "line 18: 8 → 9" in sections(page).get("Written to NetSuite", ""),
+              "and the result page shows what was written, and stops polling")
+
+
+def test_verdicts_and_marker_commit_together() -> None:
+    section("if the request cannot be recorded, neither are the verdicts")
+    import review_app.data as data
+
+    with _World() as w:
+        w.netsuite("1662")
+        c = w.client(dispatch=[].append)
+        fingerprint = w.form(c, "1662")["fingerprint"]
+        real = data._open_request
+
+        def broken(*_a, **_k):
+            raise RuntimeError("the request could not be written")
+        data._open_request = broken
+        try:
+            try:
+                data.approve(w.engine, w.po_id("1662"), reviewer=REVIEWER,
+                             fingerprint=fingerprint, now=NOW)
+                raised = False
+            except RuntimeError:
+                raised = True
+        finally:
+            data._open_request = real
+        lines = w.lines("1662")
+        check(raised and lines["S"]["human_verdict"] is None
+              and lines["S"]["state"] != "APPROVED" and w.requests("1662") == [],
+              "no verdict, no request: one transaction, so an approved PO never lacks "
+              "its marker", f"{lines['S']['state']}/{lines['S']['human_verdict']}")
+
+
+def test_never_started_does_not_look_in_progress() -> None:
+    section("'not started' and 'in progress' are different states, and look it")
+    import write_requests as wr
+
+    with _World() as w:
+        w.netsuite("1662")
+        po = w.po_id("1662")
+
+        def refuses(_request):
+            raise ConnectionError("the thread could not be started")
+        c = w.client(dispatch=refuses)
+        r = c.post(f"/po/{po}/approve", data=w.form(c, "1662"), follow_redirects=False)
+        row = w.requests("1662")[0]
+        check(r.status_code == 303 and row["finished_at"] is None and row["claim_count"] == 0,
+              "a dispatch that fails leaves the request open and unclaimed, for the sweeper")
+        check(c.get(f"/po/{po}/status").json()["state"] == "in_progress",
+              "young, it still reads as starting: a dispatch normally takes a second")
+        age_request(w.engine, po, started=-(wr.DISPATCH_THRESHOLD_SECONDS + 60))
+        status = c.get(f"/po/{po}/status").json()
+        page = c.get(f"/po/{po}/result").text
+        check(status["state"] == "not_started" and "hasn't started" in status["message"]
+              and "tries again automatically" in status["message"] and status["polling"],
+              "past the dispatch threshold it is NOT STARTED, says the tool will try again, "
+              "and keeps polling for the sweeper", status["message"][:90])
+        check('data-write-status="not_started"' in page
+              and 'data-write-status="in_progress"' not in page
+              and "Updating NetSuite now" not in page and "Not started." in main_text(page)
+              and "This usually takes about ten seconds" not in main_text(page)
+              and "Being sent to NetSuite now" not in sections(page),
+              "the page has none of 'in progress''s look, wording or progress messages")
+        check("Send the unwritten lines again" in sections(page),
+              "and it offers to send the lines now")
+        c = w.client()  # the inline worker
+        c.post(f"/po/{po}/write", data={"csrf_token": w.app.state.csrf})
+        reqs = w.requests("1662")
+        check(len(reqs) == 1 and reqs[0]["claim_count"] == 1
+              and reqs[0]["finish_reason"] == "COMPLETED"
+              and c.get(f"/po/{po}/status").json()["state"] == "done",
+              "sending it dispatches the SAME request, which the worker claims and writes",
+              f"rows={len(reqs)}")
+
+    with _World() as w:  # approved before migration 0019: no request on record at all
+        c, queued, _r = _approved_and_queued(w)
+        with w.engine.begin() as conn:
+            conn.execute(po_writes.delete())
+        status = c.get(f"/po/{w.po_id('1662')}/status").json()
+        page = c.get(f"/po/{w.po_id('1662')}/result").text
+        check(status["state"] == "not_started" and "2 approved lines" in status["message"]
+              and not status["polling"] and 'data-status-url="' not in page,
+              "approved lines with no request at all are not started, and nothing polls: "
+              "no sweeper will touch them", status["message"])
+
+    with _World() as w:  # a request RAN, yet left approved lines with nothing on record
+        c, queued, _r = _approved_and_queued(w)
+        from write_requests import utc_now
+        with w.engine.begin() as conn:
+            conn.execute(po_writes.update().values(finished_at=utc_now(),
+                                                   finish_reason="COMPLETED"))
+        status = c.get(f"/po/{w.po_id('1662')}/status").json()
+        check(status["state"] == "failed" and "no update was started" not in status["message"],
+              "after a request has run, an unaccounted line is a failure to show -- never "
+              "'no update was started' (code review, 2026-12-07)", status["state"])
+
+
+def test_an_interrupted_write_is_retried_then_stops_at_three() -> None:
+    section("an expired claim is retried by the sweeper; at three claims it stops, and says so")
+    import write_requests as wr
+    import write_worker
+
+    with _World() as w:  # interrupted once: the sweeper takes it over and it is written
+        c, queued, _r = _approved_and_queued(w)
+        po = w.po_id("1662")
+        check(write_worker.claim(w.engine, queued[0].id) is not None,
+              "a worker claims it (and then dies: its claim is left to expire)")
+        age_request(w.engine, po, claimed=-120, expires=-60)
+        status = c.get(f"/po/{po}/status").json()
+        check(status["state"] == "in_progress" and "interrupted (attempt 1 of 3)"
+              in status["message"] and "again automatically" in status["message"],
+              "an expired claim under the cap reads as being started again, not failed",
+              status["message"][:90])
+        check("line 18" in sections(c.get(f"/po/{po}/result").text)
+              .get("Being sent to NetSuite now", ""), "its lines are still 'being sent'")
+        report = write_worker.sweep_once(w.engine, send=lambda rid: run_worker(w.engine, rid))
+        row = w.requests("1662")[0]
+        check(report.dispatched == [queued[0].id] and row["claim_count"] == 2
+              and row["finish_reason"] == "COMPLETED"
+              and c.get(f"/po/{po}/status").json()["state"] == "done",
+              "the sweeper hands it to a new worker, which takes it over (claim 2) and writes it",
+              f"count={row['claim_count']} reason={row['finish_reason']}")
+
+    with _World() as w:  # at the cap: FAILED, surfaced, nothing more automatic
+        c, queued, _r = _approved_and_queued(w)
+        po = w.po_id("1662")
+        age_request(w.engine, po, claimed=-300, expires=-60, claim_token="dead-worker-3",
+                    claim_count=wr.MAX_CLAIMS)
+        sent: list = []
+        report = write_worker.sweep_once(w.engine, send=sent.append)
+        row = w.requests("1662")[0]
+        check(report.failed == [row["id"]] and sent == [] and row["finish_reason"] == "FAILED"
+              and row["claim_count"] == wr.MAX_CLAIMS,
+              "the sweeper finishes it FAILED at three claims, and dispatches nothing")
+        status = c.get(f"/po/{po}/status").json()
+        page = c.get(f"/po/{po}/result").text
+        words = " ".join(main_text(page).split())
+        check(status["state"] == "failed" and not status["polling"]
+              and "tried to update NetSuite three times and stopped" in status["message"]
+              and "Nothing more will happen automatically" in status["message"],
+              "the status says plainly: tried three times, stopped, nothing more automatic",
+              status["message"][:120])
+        check('data-write-status="failed"' in page and 'data-status-url="' not in page
+              and "three times and stopped" in words
+              and "line 18" in sections(page).get(
+                  "Not confirmed: the update stopped before it finished", ""),
+              "the page says the same, stops polling, and lists the lines as not confirmed")
+        check(write_worker.run_request(w.engine, row["id"]) == "not claimed",
+              "a late redelivery cannot claim it: finished requests are never claimed again")
+        c = w.client()  # a person's send again opens a NEW request
+        c.post(f"/po/{po}/write", data={"csrf_token": w.app.state.csrf})
+        # As a set: both requests can open within one second, and SQLite's clock has
+        # whole seconds, so their started_at can tie.
+        outcomes = sorted((r["claim_count"], r["finish_reason"]) for r in w.requests("1662"))
+        check(outcomes == [(1, "COMPLETED"), (wr.MAX_CLAIMS, "FAILED")],
+              "only a person's 'send again' follows the cap: a new request, written",
+              str(outcomes))
+
+    with _World() as w:  # at the cap, with NOTHING left to send: FAILED must still stick
+        c, queued, _r = _approved_and_queued(w)
+        with w.engine.begin() as conn:
+            conn.execute(proposed_changes.update()
+                         .where(proposed_changes.c.shipment_po_id == w.po_id("1662"))
+                         .where(proposed_changes.c.state == "APPROVED")
+                         .values(state="WRITTEN", quantity_write_status="WRITTEN"))
+        age_request(w.engine, w.po_id("1662"), claimed=-300, expires=-60,
+                    claim_token="dead-worker-3", claim_count=wr.MAX_CLAIMS)
+        c = w.client()
+        r = c.post(f"/po/{w.po_id('1662')}/write", data={"csrf_token": w.app.state.csrf})
+        reqs = w.requests("1662")
+        check(r.status_code == 409 and "nothing on this PO to send again" in main_text(r.text)
+              and len(reqs) == 1 and reqs[0]["finish_reason"] == "FAILED",
+              "send again is refused, and the capped request is FAILED anyway: the refusal "
+              "does not roll the finish back", str([q["finish_reason"] for q in reqs]))
+
+
+def test_the_status_endpoint_reports_each_outcome() -> None:
+    section("status: done, refused and failed, from the records")
+    import requests.exceptions as rex
+
+    cases = (("done", {}, None),
+             ("refused", {19: {"isOpen": False, "isClosed": True}}, None),
+             ("failed", {}, [(rex.ReadTimeout("timed out"), False)] * 3))
+    for want, overrides, failures in cases:
+        with _World() as w:
+            ns = w.netsuite("1662", line_overrides=overrides)
+            if failures:
+                ns.patch_failures = failures
+            c = w.client()
+            c.post(f"/po/{w.po_id('1662')}/approve", data=w.form(c, "1662"))
+            got = c.get(f"/po/{w.po_id('1662')}/status").json()
+            page = c.get(f"/po/{w.po_id('1662')}/result").text
+            check(got["state"] == want and not got["polling"]
+                  and f'data-write-status="{want}"' in page and 'data-status-url="' not in page,
+                  f"{want}: the endpoint and the page agree, and nothing polls", got["state"])
+    with _World() as w:
+        r = w.client().get("/po/not-a-po/status")
+        check(r.status_code == 404, "an unknown PO is a 404")
+
+
+def test_no_dispatcher_refuses_before_recording() -> None:
+    section("with no dispatcher, Approve and send again refuse and record nothing")
+    with _World() as w:
+        w.netsuite("1662")
+        c = w.client(dispatch=None)
+        r = c.post(f"/po/{w.po_id('1662')}/approve", data=w.form(c, "1662"))
+        lines = w.lines("1662")
+        check(r.status_code == 503 and "Approving is switched off" in r.text
+              and lines["S"]["human_verdict"] is None and w.requests("1662") == [],
+              "Approve: refused, no verdict, no request")
+        r = c.post(f"/po/{w.po_id('1662')}/write", data={"csrf_token": w.app.state.csrf})
+        check(r.status_code == 503 and w.requests("1662") == [], "send again: the same")
+
+
+def test_giving_up_an_abandoned_request_names_her() -> None:
+    section("'leave as they are' finishes an abandoned request GIVEN_UP, naming her")
+    import write_worker
+
+    with _World() as w:
+        c, queued, _r = _approved_and_queued(w)
+        write_worker.claim(w.engine, queued[0].id)
+        r = c.post(f"/po/{w.po_id('1662')}/give-up", data={"csrf_token": w.app.state.csrf})
+        check(r.status_code == 409 and w.requests("1662")[0]["finished_at"] is None,
+              "refused while a worker's claim is live")
+        age_request(w.engine, w.po_id("1662"), claimed=-120, expires=-60)
+        c.post(f"/po/{w.po_id('1662')}/give-up", data={"csrf_token": w.app.state.csrf})
+        req = w.requests("1662")[0]
+        check(req["finish_reason"] == "GIVEN_UP" and req["finished_by"] == REVIEWER
+              and w.lines("1662")["S"]["state"] == "DISCARDED",
+              "once the claim has expired: GIVEN_UP by her, and its lines are left as they are",
+              f"{req['finish_reason']}/{req['finished_by']}")
 
 
 def test_unwritten_lines_can_be_sent_again() -> None:
@@ -1416,15 +1798,21 @@ PERMITTED_SIGNATURE = (
     ("shipment_po_id", "POSITIONAL_OR_KEYWORD", "<none>"),
     ("client", "KEYWORD_ONLY", None),
     ("now", "KEYWORD_ONLY", None),
+    # MOVED ON PURPOSE 2026-12-07 (step 3): the write worker passes the request it
+    # runs under, so every attempt row names it (0019's rules). Still no way to pass
+    # fields; and the review app calls this function not at all.
+    ("po_write_id", "KEYWORD_ONLY", None),
 )
 #: The keywords the app may pass. `client` is for tests: an app that builds its
 #: own client has reached past the one function.
 PERMITTED_KEYWORDS = {"now"}
-WRITE_SIDE = ("netsuite_client", "matcher", "ingest", PERMITTED_MODULE)
+# `write_worker` joined 2026-12-07: it runs the write, so the app may not import it.
+WRITE_SIDE = ("netsuite_client", "matcher", "ingest", PERMITTED_MODULE, "write_worker")
 
 
-def _write_side_reach(name: str, source: str) -> list[str]:
-    """Every way `source` reaches the write side beyond the one permitted function."""
+def _write_side_reach(name: str, source: str, *, permit: bool = True) -> list[str]:
+    """Every way `source` reaches the write side beyond the one permitted function --
+    or, with `permit=False`, at all."""
     found = []
     for node in ast.walk(ast.parse(source)):
         where = f"{name}:{getattr(node, 'lineno', '?')}"
@@ -1433,7 +1821,7 @@ def _write_side_reach(name: str, source: str) -> list[str]:
                       if a.name.split(".")[0] in WRITE_SIDE]
         elif isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] in WRITE_SIDE:
             for a in node.names:
-                if not (node.module == PERMITTED_MODULE and node.level == 0
+                if not (permit and node.module == PERMITTED_MODULE and node.level == 0
                         and a.name == PERMITTED_FUNCTION and a.asname is None):
                     found.append(f"{where}: from {node.module} import {a.name}"
                                  + (f" as {a.asname}" if a.asname else ""))
@@ -1456,10 +1844,16 @@ def test_review_app_never_imports_netsuite_client() -> None:
     section("the review app reaches NetSuite through ONE function, and nothing else")
     package = HERE / "review_app"
     reach = []
+    # NARROWED 2026-12-07 (the Approve rework): the package takes NOTHING from the
+    # write side, not even the one function it was permitted. Approve hands a write
+    # request to an injected dispatcher, and the write runs outside review_app. A
+    # synchronous `write_po_batch(...)` re-added to app.py would bypass the
+    # write-started marker and the claim entirely, so it fails here.
     for path in package.rglob("*.py"):
-        reach += _write_side_reach(path.name, path.read_text(encoding="utf-8"))
-    check(not reach, f"review_app takes nothing from netsuite_client, matcher or ingest, and "
-          f"only {PERMITTED_FUNCTION} from {PERMITTED_MODULE}", str(reach or "none"))
+        reach += _write_side_reach(path.name, path.read_text(encoding="utf-8"), permit=False)
+    check(not reach, "review_app takes nothing from netsuite_client, matcher, ingest or "
+          f"{PERMITTED_MODULE}: the write runs in the dispatcher it is given",
+          str(reach or "none"))
 
     # The scanner must be able to fail, on every widening it exists to catch.
     permitted = (f"from {PERMITTED_MODULE} import {PERMITTED_FUNCTION}\n"
@@ -1482,6 +1876,9 @@ def test_review_app_never_imports_netsuite_client() -> None:
     check(not _write_side_reach("x", permitted) and not missed,
           "the scanner passes the permitted call and catches each widening",
           f"missed: {missed}" if missed else f"{len(widenings)} widenings caught")
+    check(_write_side_reach("x", permitted, permit=False) != [],
+          "and with nothing permitted -- the review app's own scan -- it catches even "
+          "the formerly permitted import and call")
 
     import inspect
 

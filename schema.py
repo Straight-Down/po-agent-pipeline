@@ -1094,7 +1094,13 @@ write_attempts = Table(
 #: taken). So the expiry MUST be longer than the longest write a worker can make,
 #: or be renewed while it runs. Otherwise a live write's claim is taken over and
 #: two writes run at once -- the case the claim exists to prevent. A takeover after
-#: a write that DID land is covered by the write path's re-read and ALREADY_PRESENT.
+#: a write that DID land is covered by the write path's re-read: the line then holds
+#: the approved figure and is recorded CONFIRMED (or ALREADY_PRESENT, when an
+#: earlier attempt of that proposal is on record as sent and unconfirmed). A worker
+#: killed mid-PATCH leaves no attempt row, so CONFIRMED is the usual outcome, and
+#: it counts as the accumulation base. Never a second write. **The gap that
+#: remains:** a worker whose claim lapses (renewals failing for a whole TTL) cannot
+#: stop a PATCH already in flight; it logs CRITICAL (`write_worker._keep_claim`).
 #:
 #: **One open request per PO** (`ux_po_writes_one_open_per_po`), independent of
 #: the claim: two requests can never both be in flight.
@@ -1135,7 +1141,8 @@ write_attempts = Table(
 #:   by a person, opens a new request. **The expiry rule above gates FAILED too:**
 #:   finishing FAILED closes the request, after which a new one may open. If the
 #:   fourth worker is still writing past its expiry, that new request's write runs
-#:   beside it. So the TTL must exceed the longest write here as everywhere.
+#:   beside it. So the claim must outlive the longest write here as everywhere:
+#:   renewed while the write runs (`write_worker._keep_claim`).
 #: - **An open request whose claim has expired is dispatched again**, by whatever
 #:   sweeps for lost dispatches, when no redelivery arrives (the worker died and its
 #:   queue message is gone): the next worker takes the claim over, while

@@ -1,11 +1,11 @@
 """
 The NetSuite write: approved quantities, one batch PATCH per PO (Phase 4 decision 2).
 
-`write_po_batch` is the ONE function the review app may call from the write
-side. `test_review_app_never_imports_netsuite_client` pins its name and
-signature and fails if the app imports anything else from here, from
-`netsuite_client`, or from `matcher`/`ingest`. Wired to the review app's Approve
-on 2026-11-02.
+`write_po_batch` is the ONE entry point to the write side. Its caller is the
+write worker (`write_worker.run_request`, since 2026-12-07), running a claimed
+`po_writes` request; until then it was the review app's Approve. The review app
+now imports nothing from here (`test_review_app_never_imports_netsuite_client`,
+which also pins this function's signature).
 `write_approved_quantity` -- one line, one request -- is the internal helper
 for the batch's per-line fallback.
 
@@ -110,6 +110,7 @@ import logging
 import os
 import re
 import uuid
+from contextvars import ContextVar
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Optional
@@ -226,15 +227,36 @@ class PoWriteResult:
         return [r for r in self.lines if r.status == status]
 
 
+#: The write request (`po_writes`, migration 0019) the current call runs under, so
+#: that every attempt row it records names it (`write_attempts.po_write_id`). Set
+#: only by `write_po_batch`, for the length of its call; every `_Attempt` reads it
+#: in `_insert`. A context variable rather than a parameter on each of the nine
+#: places an attempt is built: one source, impossible to miss at one of them.
+_REQUEST: ContextVar[Optional[str]] = ContextVar("po_write_id", default=None)
+
+
 def write_po_batch(
-    engine, shipment_po_id: str, *, client=None, now: Optional[dt.datetime] = None
+    engine, shipment_po_id: str, *, client=None, now: Optional[dt.datetime] = None,
+    po_write_id: Optional[str] = None,
 ) -> PoWriteResult:
     """
     Write every approved line of one PO in one PATCH. See the module docstring.
 
-    The review app's ONE entry point to the write side. `client` exists for
-    tests; the app must not pass it (the guard test checks).
+    The ONE entry point to the write side, called by the write worker
+    (`write_worker.run_request`) under a claimed request, whose id it passes as
+    `po_write_id` so each attempt row names it (0019's rules). `client` exists for
+    tests. The review app calls nothing here (2026-12-07).
     """
+    token = _REQUEST.set(po_write_id)
+    try:
+        return _write_po_batch(engine, shipment_po_id, client=client, now=now)
+    finally:
+        _REQUEST.reset(token)
+
+
+def _write_po_batch(
+    engine, shipment_po_id: str, *, client=None, now: Optional[dt.datetime] = None
+) -> PoWriteResult:
     now = now or _utcnow()
     head, rows = _load_po(engine, shipment_po_id)
     po = f"PO {head.po_number_key}"
@@ -464,7 +486,7 @@ def write_approved_quantity(
     Write one approved line's quantity to NetSuite, in its own request.
 
     The INTERNAL helper for `write_po_batch`'s per-line fallback (a 400 naming
-    no line). The review app calls `write_po_batch`, never this.
+    no line). Callers use `write_po_batch`, never this.
     """
     now = now or _utcnow()
     row = _load(engine, change_id)
@@ -897,7 +919,7 @@ class _Attempt:
                 "idempotency_key": self.idempotency_key, "outcome": outcome,
                 "previous_quantity": previous, "http_status": http_status,
                 "error_kind": error_kind, "error_detail": detail,
-                "attempted_at": self.now,
+                "attempted_at": self.now, "po_write_id": _REQUEST.get(),
             })
             if to_state != from_state:
                 sc.assert_transition(conn, from_state, to_state)

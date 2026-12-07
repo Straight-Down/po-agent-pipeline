@@ -7,10 +7,18 @@ configured reviewer (`Settings.reviewer`). And every POST carries a per-process
 token: without it, any web page open in the same browser could submit an
 approval to 127.0.0.1.
 
-**Approve writes to NetSuite** (2026-11-02): it records the verdicts, then calls
-`write_po_batch` -- the ONE function this package may take from the write side
-(`test_review_app_never_imports_netsuite_client`) -- while the reviewer waits,
-then redirects to the PO's result page, which is rebuilt from the database.
+**Approve does not wait for NetSuite** (Kiko, 2026-12-07; Deployment Plan section
+6.2, the long-Approve decision). It records the verdicts, the write-started marker
+and the request's claim in ONE transaction (`data.approve`), hands the request to
+the `dispatch` callable it was given, and redirects to the result page at once.
+That page polls `/po/{id}/status` until the write's outcome is known. "Send again"
+works the same way (`data.request_write`).
+
+**This package imports nothing that can write to NetSuite.** The write runs in
+whatever `dispatch` hands the request to, which the composition root supplies
+(`test_review_app_never_imports_netsuite_client`). With no dispatcher, Approve and
+"send again" refuse before recording anything: a request nothing would ever run
+must not be opened.
 """
 
 from __future__ import annotations
@@ -19,17 +27,33 @@ import datetime as dt
 import logging
 import secrets
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from fastapi import FastAPI, Form, Request
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
 from review_app import data, wording
 from review_app.settings import Settings
-from write_path import write_po_batch
 
 logger = logging.getLogger(__name__)
+
+#: Hands one write request to whatever runs the write, and returns PROMPTLY: it
+#: must not perform the write in the caller's request.
+#:
+#: The request carries NO claim (Kiko, 2026-12-07): the worker it reaches takes
+#: one with the conditional UPDATE, so a request handed over twice -- a dispatcher
+#: that raised after delivering, the sweeper -- is written once. A raise is only
+#: logged; the request stays open and unclaimed, and the sweeper hands it on. The
+#: one dispatcher is `write_worker.dispatch` (a thread), wired in `serve_review.py`.
+Dispatch = Callable[[data.WriteRequest], None]
+
+NO_DISPATCHER = data.ReviewRefused(
+    "Approving is switched off in this copy of the review app: nothing is set up to "
+    "send the update to NetSuite, so nothing was saved.", 503,
+    title="Approving is switched off",
+    detail="create_app was given no write dispatcher: started with `python -m "
+           "review_app` (view only) rather than serve_review.py")
 
 TEMPLATES = Path(__file__).resolve().parent / "templates"
 
@@ -41,7 +65,8 @@ def _qty(value) -> str:
     return text.rstrip("0").rstrip(".") if "." in text else text
 
 
-def create_app(settings: Settings, engine=None, now=None) -> FastAPI:
+def create_app(settings: Settings, engine=None, now=None,
+               dispatch: Optional[Dispatch] = None) -> FastAPI:
     import schema as sc
 
     engine = engine or sc.connect(settings.db_url)
@@ -128,60 +153,85 @@ def create_app(settings: Settings, engine=None, now=None) -> FastAPI:
             has_results = data.has_write_results(conn, shipment_po_id)
         return page(request, "po.html", view=view, has_results=has_results)
 
-    def write_now(shipment_po_id: str) -> Optional[data.ReviewRefused]:
-        """Write the PO's approved lines. None on a normal outcome -- refusals and
-        NetSuite failures included, since those are per-line results, all of them
-        recorded in the database (a refusal before NetSuite was contacted as an
-        audit event), so the result page needs nothing from this call. A refusal
-        to show only if the write path RAISED, which is a bug, not a NetSuite
-        problem."""
+    def hand_over(write: Optional[data.WriteRequest]) -> None:
+        """Dispatch a committed request. If the dispatcher fails, the request stays
+        open and UNCLAIMED: the page reads "starting" until the dispatch threshold,
+        then "not started", and the sweeper hands it on (the po_writes rules). Nothing
+        to undo here -- Approve holds no claim. Logged at ERROR."""
+        if write is None:
+            return
         try:
-            write_po_batch(engine, shipment_po_id)
-        except Exception as exc:  # noqa: BLE001 -- shown and logged, never swallowed
-            logger.exception("write_po_batch raised for shipment_po %s", shipment_po_id)
-            return data.ReviewRefused(
-                "Your approval is saved, but the tool hit an error while updating NetSuite, "
-                "so it can't say which lines changed there. Open this PO and check its "
-                "results before doing anything else, and let Kiko know.", 500,
-                title="NetSuite may not have been updated",
-                detail=f"{type(exc).__name__}: {exc}")
-        return None
+            dispatch(write)
+        except Exception:  # noqa: BLE001 -- the sweeper recovers it; logged
+            logger.exception("could not dispatch write request %s for shipment_po %s; the "
+                             "sweeper will hand it on", write.id, write.shipment_po_id)
+
+    def result_page(shipment_po_id: str) -> RedirectResponse:
+        return RedirectResponse(f"/po/{shipment_po_id}/result", status_code=303)
 
     @app.post("/po/{shipment_po_id}/approve")
     def approve(request: Request, shipment_po_id: str, csrf_token: str = Form(""),
                 fingerprint: str = Form("")):
         try:
             check_csrf(csrf_token)
-            data.approve(engine, shipment_po_id, reviewer=settings.reviewer,
-                         fingerprint=fingerprint, now=clock())
+            if dispatch is None:
+                raise NO_DISPATCHER
         except data.ReviewRefused as exc:
             return refuse(request, exc)
-        failure = write_now(shipment_po_id)
-        if failure is not None:
-            return refuse(request, failure)
-        return RedirectResponse(f"/po/{shipment_po_id}/result", status_code=303)
+        # A repeated Approve -- its first response was lost, or the button was pressed
+        # again -- leads back to the result page, never to a second approval or to the
+        # "something changed" refusal, whose wording would confuse here.
+        with engine.connect() as conn:
+            if data.open_write_request(conn, shipment_po_id) is not None:
+                return result_page(shipment_po_id)
+        try:
+            counts = data.approve(engine, shipment_po_id, reviewer=settings.reviewer,
+                                  fingerprint=fingerprint, now=clock())
+        except data.ReviewRefused as exc:
+            with engine.connect() as conn:
+                view = data.load_po(conn, shipment_po_id)
+                already = (view is not None and not view.awaiting
+                           and data.has_write_request(conn, shipment_po_id))
+            if already:  # decided and sent already: this was the same click again
+                return result_page(shipment_po_id)
+            return refuse(request, exc)
+        hand_over(counts["write"])
+        return result_page(shipment_po_id)
 
     @app.post("/po/{shipment_po_id}/write")
     def write_again(request: Request, shipment_po_id: str, csrf_token: str = Form("")):
         """Send the approved lines that aren't written yet. Per-line retry, no
-        re-approval (partial-failure ruling, Paula 2026-09-16)."""
+        re-approval (partial-failure ruling, Paula 2026-09-16). Like Approve, it
+        opens a request and does not wait for the write."""
         try:
             check_csrf(csrf_token)
+            if dispatch is None:
+                raise NO_DISPATCHER
+            write = data.request_write(engine, shipment_po_id, reviewer=settings.reviewer)
         except data.ReviewRefused as exc:
             return refuse(request, exc)
-        failure = write_now(shipment_po_id)
-        if failure is not None:
-            return refuse(request, failure)
-        return RedirectResponse(f"/po/{shipment_po_id}/result", status_code=303)
+        hand_over(write)
+        return result_page(shipment_po_id)
+
+    @app.get("/po/{shipment_po_id}/status")
+    def status(shipment_po_id: str):
+        """Where the PO's write stands, for the result page to poll. Read-only, and
+        rebuilt from the records on every call, so a lost poll costs nothing."""
+        with engine.connect() as conn:
+            if data.load_po(conn, shipment_po_id) is None:
+                return JSONResponse({"state": "unknown", "message": "no such PO"},
+                                    status_code=404)
+            current = data.write_status(conn, shipment_po_id)
+        return JSONResponse(current.as_json(), headers={"Cache-Control": "no-store"})
 
     @app.post("/po/{shipment_po_id}/give-up")
     def give_up(request: Request, shipment_po_id: str, csrf_token: str = Form("")):
         """Leave the unwritten lines as they are in NetSuite: the reviewer's decision."""
         try:
             check_csrf(csrf_token)
+            data.give_up(engine, shipment_po_id, reviewer=settings.reviewer, now=clock())
         except data.ReviewRefused as exc:
             return refuse(request, exc)
-        data.give_up(engine, shipment_po_id, reviewer=settings.reviewer, now=clock())
         return RedirectResponse(f"/po/{shipment_po_id}/result", status_code=303)
 
     @app.get("/po/{shipment_po_id}/result", response_class=HTMLResponse)
@@ -192,13 +242,19 @@ def create_app(settings: Settings, engine=None, now=None) -> FastAPI:
                 return refuse(request, data.ReviewRefused(
                     "This PO isn't in your review list.", 404, title="Not found",
                     detail=f"no shipment_pos row {shipment_po_id!r}"))
+            current = data.write_status(conn, shipment_po_id)
             results = data.write_results(conn, shipment_po_id)
-            retry = data.retryable_count(conn, shipment_po_id)
-            unwritten = data.unwritten_count(conn, shipment_po_id)
+            # Nothing to send again, and nothing to give up, while a write runs:
+            # "send again" during a write is the double write (section 6.2). A lost
+            # dispatch (NOT_STARTED) still polls, for the sweeper, but she may send it.
+            running = current.state == data.IN_PROGRESS
+            retry = 0 if running else data.retryable_count(conn, shipment_po_id)
+            unwritten = 0 if running else data.unwritten_count(conn, shipment_po_id)
         groups = [(key, heading, [r for r in results if r.group == key])
                   for key, heading in data.RESULT_GROUPS]
         return page(request, "result.html", view=view, retry=retry, unwritten=unwritten,
-                    groups=[g for g in groups if g[2]])
+                    groups=[g for g in groups if g[2]], write=current,
+                    poll_limit_s=int(data.POLL_LIMIT.total_seconds()))
 
     @app.post("/po/{shipment_po_id}/reject")
     def reject(request: Request, shipment_po_id: str, csrf_token: str = Form(""),

@@ -65,9 +65,9 @@ def _no_live_netsuite() -> None:
     """
     Make the write path's default client one it REFUSES, for the whole session.
 
-    The review app's Approve calls `write_po_batch` without a client (it may not
-    pass one), which builds a live client from `.env` -- the sandbox. A test that
-    approves must never write there. A stand-in with no config is refused by
+    The write worker calls `write_po_batch` without a client unless a test passes
+    one, which builds a live client from `.env` -- the sandbox. A test that
+    approves, through the review app's dispatcher, must never write there. A stand-in with no config is refused by
     `write_path._account_refusal` before any request; a test that wants writes
     installs a fake NetSuite as `write_path._live` and puts this back after.
     """

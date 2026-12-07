@@ -5,6 +5,39 @@
 <h1 class="po-title">PO {{ po.po_number_printed }}: what changed in NetSuite</h1>
 <p class="muted lede"><a href="/po/{{ view.id }}">Back to the PO</a>{% if po.ns_tranid %} · {{ po.ns_tranid }} in NetSuite{% endif %}</p>
 
+{# Where the write stands. Five states, and none looks like another: "not started"
+   -- something she can act on -- never wears the waiting look, the wording or the
+   progress messages of "in progress" (Deployment Plan section 6.2). Both poll while
+   the records can change without her: a running write, or a lost dispatch the
+   sweeper will hand on (`write.polling`). #}
+{% macro poll_attrs() %}data-status-url="/po/{{ view.id }}/status" data-elapsed="{{ write.elapsed_s or 0 }}" data-poll-limit="{{ poll_limit_s }}"{% endmacro %}
+{% if write.state == "in_progress" %}
+<div class="card info write-status" data-write-status="in_progress" {{ poll_attrs() }}
+     role="status" aria-live="polite">
+  <p class="plain"><strong>Updating NetSuite now.</strong>
+  {% if write.message != "Updating NetSuite." %}{{ write.message }}{% endif %}
+  <span class="stage">This usually takes about ten seconds.</span></p>
+  <p class="muted">Your approval is saved. The update carries on if you leave this page; come back to this PO to see how it went.</p>
+  <noscript><p class="muted">Reload this page to see whether it has finished.</p></noscript>
+</div>
+{% elif write.state == "not_started" %}
+<div class="card write-status" data-write-status="not_started"{% if write.polling %} {{ poll_attrs() }}{% endif %}>
+  <p class="plain"><strong>Not started.</strong> {{ write.message }}</p>
+</div>
+{% elif write.state == "failed" %}
+<div class="card warn write-status" data-write-status="failed" role="alert">
+  <p class="plain"><strong>Not finished.</strong> {{ write.message }}</p>
+</div>
+{% elif write.state == "refused" %}
+<div class="card warn write-status" data-write-status="refused">
+  <p class="plain"><strong>Some lines refused.</strong> {{ write.message }}</p>
+</div>
+{% elif write.state == "done" %}
+<div class="card write-status" data-write-status="done">
+  <p class="plain"><strong>Done.</strong> {{ write.message }}</p>
+</div>
+{% endif %}
+
 {% set changed = groups|selectattr("0", "in", ["written", "already_present"])|list %}
 {% if changed %}
 <div class="card ref">
@@ -20,7 +53,7 @@
 
 {% for key, heading, lines in groups %}
 <h2>{{ heading }} ({{ lines|length }})</h2>
-<div class="card{{ ' info' if key in ('already_present', 'not_sent') }}{{ ' warn' if key in ('refused', 'failed') }}">
+<div class="card{{ ' info' if key in ('already_present', 'not_sent', 'sending') }}{{ ' warn' if key in ('refused', 'failed', 'unfinished') }}">
   {% if key == "already_present" %}
   <p class="muted">NetSuite already showed the new quantity when the tool came back to these
   lines, and an earlier attempt had sent exactly that number without NetSuite confirming it.
@@ -31,7 +64,7 @@
   <ul class="results">
   {% for r in lines %}
     <li>
-      {% if key in ("written", "already_present", "refused", "failed", "not_sent") %}
+      {% if key in ("written", "already_present", "refused", "failed", "not_sent", "sending", "unfinished") %}
         <strong class="arrow">{{ r.arrow }}</strong> · {{ r.line.label }}
       {% else %}
         <strong>line {{ r.line.ns_line_id or "–" }}</strong> · {{ r.line.label }}
@@ -47,11 +80,10 @@
 <h2>Send the unwritten lines again</h2>
 <form class="card" method="post" action="/po/{{ view.id }}/write" data-writes>
   <input type="hidden" name="csrf_token" value="{{ csrf }}">
-  <p class="plain">{{ retry }} approved line{{ "s" if retry != 1 }} didn't go through, and can be sent again.
+  <p class="plain">{{ retry }} approved line{{ "s" if retry != 1 }} {{ "haven't" if retry != 1 else "hasn't" }} gone through, and can be sent again.
   Sending again checks each line in NetSuite first, so it won't write over a change someone
   else made.</p>
   <button type="submit">Send {{ retry }} line{{ "s" if retry != 1 }} to NetSuite again</button>
-  <p class="working" role="status" aria-live="polite" hidden></p>
 </form>
 {% endif %}
 

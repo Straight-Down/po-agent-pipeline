@@ -64,7 +64,7 @@ flowchart TD
     H --> I[Diff engine<br/>old vs proposed values]
     I --> J[(Database:<br/>shipments, proposed_changes,<br/>audit_log)]
     J --> K[Review screen<br/>web app, per PO]
-    K -->|Approve: written while she waits| L[NetSuite write-back<br/>one batch PATCH per PO]
+    K -->|Approve: a write request; the page polls| L[NetSuite write-back<br/>one batch PATCH per PO]
     K -->|Rejected| J
     L --> M[Result page<br/>per line]
     L --> J
@@ -72,7 +72,7 @@ flowchart TD
 
 *Corrected 2026-11-18.* The diagram showed Paula's own mailbox, email approval through an HTTP trigger, and a confirmation notification. The design is now:
 - the `shipments@` shared mailbox (§4.1, Intake);
-- a review web app where Approve writes synchronously and shows the result per line (`RUNBOOK.md` §11, Phase 4 decisions 2-3);
+- a review web app where Approve starts the write and the result page polls for it, per line (`RUNBOOK.md` §11, Phase 4 decisions 2-3; synchronous until 2026-12-07);
 - a once-daily digest email, which only says changes are waiting, not built (decision 1).
 
 The polling job is built. The timer trigger that would run it unattended is not, because there is no hosting yet.
@@ -110,7 +110,7 @@ Human-in-the-loop step, permanent by design (per Paula's and Kiko's decision thi
 **Built: a review web app, approval per PO** (corrected 2026-11-18). This is the "small dashboard" option below.
 - **The app.** `review_app/`, built 2026-09-30, is a FastAPI app with a queue and a page per PO, running locally on 127.0.0.1 with no login for now. The reviewer it records is therefore an unauthenticated label (`PO_AGENT_REVIEWER`), and **a sign-in that establishes the reviewer's identity is a cutover prerequisite** (`RUNBOOK.md` §12 item 8).
 - **Approve and Reject are per PO** (Paula, 2026-09-16). Lines that can't be changed are left out of Approve and listed. Reject requires a reason and confirms what it covers first.
-- **Approve writes to NetSuite while she waits** and shows a result page, line by line.
+- **Approve writes to NetSuite** and shows a result page, line by line. From 2026-11-02 the write ran while she waited. Since 2026-12-07 Approve records a write request and returns at once, and the result page polls for the outcome (Deployment Plan §6.2). A worker thread claims the request and writes, and a sweeper retries what a dead worker left, up to three claims in all, then marks it FAILED for the reviewer (`write_worker.py`; run with writes through `serve_review.py`).
 - **Requirements:** `PO-Update-Automation-Phase3-Requirements.md`. Decisions: `RUNBOOK.md` §11.
 
 **The two options as first set out, kept for the reasoning:**
@@ -148,7 +148,7 @@ Every shipment processed, every proposed change, who approved it and when, and t
 | NetSuite | SuiteTalk REST Web Services | Confirmed available on the account; standard REST API handles the sublist writes directly, no RESTlet needed (§6) |
 | LLM | Anthropic API (Claude) | Flexible-format extraction, human-readable change summaries |
 | Database | **Azure SQL Database, Basic tier (DTU)**: `sqldb-po-agent` (production) and `sqldb-po-agent-test`. ~~Serverless compute tier~~ was the plan (corrected 2026-11-18) | See below |
-| Review UI | **v1 built 2026-09-30: a FastAPI web app** (`review_app/`), **approve/reject per PO** (confirmed by Paula 2026-09-16; see `PO-Update-Automation-Phase3-Requirements.md` §6). Approve writes to NetSuite synchronously (since 2026-11-02). It runs locally today (127.0.0.1, no login). How it is hosted is not decided. A sign-in that establishes the reviewer's identity is required before cutover (`RUNBOOK.md` §12 item 8), and how it is implemented is not decided | Keeps v1 scope small. **Not per shipment:** one Inprotex sheet interleaves six POs, so a shipment-level click fires writes across unrelated orders (§6.2). No date is written, so Approve needs no date input (§6.3) |
+| Review UI | **v1 built 2026-09-30: a FastAPI web app** (`review_app/`), **approve/reject per PO** (confirmed by Paula 2026-09-16; see `PO-Update-Automation-Phase3-Requirements.md` §6). Approve writes to NetSuite: synchronously from 2026-11-02; since 2026-12-07 it records a write request and returns at once, a worker thread writes, and the result page polls. It runs locally today (127.0.0.1, no login). How it is hosted is not decided. A sign-in that establishes the reviewer's identity is required before cutover (`RUNBOOK.md` §12 item 8), and how it is implemented is not decided | Keeps v1 scope small. **Not per shipment:** one Inprotex sheet interleaves six POs, so a shipment-level click fires writes across unrelated orders (§6.2). No date is written, so Approve needs no date input (§6.3) |
 
 #### Hosting & trigger decision
 

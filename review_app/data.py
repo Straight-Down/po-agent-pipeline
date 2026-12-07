@@ -1,10 +1,12 @@
 """
-What the review screens read, and the two decisions they write.
+What the review screens read, and the decisions they write.
 
 Imports `schema` and nothing that can reach NetSuite. An approval here is a row
-update and an audit row. The write that follows it is `write_path.write_po_batch`,
-called by `app.py` -- the one function this package may take from the write side
--- and its outcome is read back here from `write_attempts` (`write_results`).
+update, an audit row and -- in the same transaction -- a write request
+(`po_writes`, migration 0019) with its first claim taken. The write itself runs
+apart from the request (Deployment Plan section 6.2, the long-Approve decision):
+`app.py` hands the request to a dispatcher it is given, and the outcome is read
+back here from `write_attempts` (`write_results`) and the request (`write_status`).
 """
 
 from __future__ import annotations
@@ -12,6 +14,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import logging
 import re
 import urllib.parse
 from dataclasses import dataclass, field
@@ -20,8 +23,10 @@ from pathlib import Path
 from typing import Any, Optional
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 import schema as sc
+import write_requests as wr
 from review_app import wording
 from schema import (
     attachments,
@@ -29,11 +34,14 @@ from schema import (
     change_candidates,
     message_attachments,
     messages,
+    po_writes,
     proposed_changes,
     shipment_pos,
     shipments,
     write_attempts,
 )
+
+logger = logging.getLogger(__name__)
 
 #: States a line can be in while it still waits on a human.
 REVIEW_STATES = (
@@ -487,8 +495,9 @@ def _load_for_decision(conn, shipment_po_id: str, fingerprint: str) -> PoView:
 def approve(engine, shipment_po_id: str, *, reviewer: str, fingerprint: str,
             now: dt.datetime) -> dict:
     """
-    Record Paula's approval of one PO: states and verdicts, nothing else. The
-    caller (`app.py`) then writes the approved quantities to NetSuite. Every
+    Record Paula's approval of one PO: states, verdicts and the write request.
+    The caller (`app.py`) then dispatches the request; the write runs apart from
+    this call, and nothing is sent to NetSuite here. Every
     covered line gets a verdict (Requirements §1), including NO_CHANGE lines
     accepted as they are. Excluded lines (`PoView.excluded`) get nothing: they are
     not approved, not written, and stay awaiting a decision.
@@ -498,44 +507,75 @@ def approve(engine, shipment_po_id: str, *, reviewer: str, fingerprint: str,
     NO_CHANGE. There is no receipt date: this tool writes none, and approving
     one used to leave lines APPROVED with nothing a write could ever send. So a
     line reaches APPROVED here only with `approved_quantity` set.
+
+    **The write request, in the same transaction** (Kiko, 2026-12-07; Deployment
+    Plan section 6.2). When any line is approved for writing, the verdicts, the
+    write-started marker (a `po_writes` row) and the request's first claim commit
+    together, or none of them does. A crash between them would otherwise leave an
+    approved PO with no marker, reading "not sent yet" while a write might run. The
+    request comes back as `counts["write"]` for the caller to dispatch; NOTHING is
+    sent to NetSuite here.
     """
-    counts = {"approved": 0, "accepted_unchanged": 0}
-    with engine.begin() as conn:
-        view = _load_for_decision(conn, shipment_po_id, fingerprint)
-        if not view.can_approve:
-            raise ReviewRefused(
-                "There's nothing on this PO to approve. Reload the page to see why.", 409,
-                detail="; ".join(f"{ln.label}: {ln.block_reason or ln.state}"
-                                 for ln in view.excluded) or "nothing to approve")
-        for line in view.covered:
-            row = line.row
-            values: dict[str, Any] = {"human_verdict": "ACCEPTED", "verdict_by": reviewer,
-                                      "verdict_at": now, "updated_at": now}
-            scopes = []
-            if line.disposition == "approve":
-                # ALWAYS the quantity scope, even when the figure already matches
-                # NetSuite. A flagged (NEEDS_ATTENTION) line can carry a correct
-                # number; approving it without a scope left it NEEDS_ATTENTION with a
-                # verdict -- off the queue, never approved. APPROVED means "a human
-                # approved at least one scope", so this line gets one.
-                values.update(approved_quantity=row["proposed_quantity"],
-                              quantity_approved_by=reviewer, quantity_approved_at=now,
-                              quantity_write_status="APPROVED")
-                scopes.append("QUANTITY")
-            to_state = sc.STATE_APPROVED if scopes else row["state"]
-            if to_state != row["state"]:
-                sc.assert_transition(conn, row["state"], to_state)
-                values["state"] = to_state
-            conn.execute(proposed_changes.update().where(proposed_changes.c.id == row["id"])
-                         .values(**values))
-            _audit(conn, now=now, reviewer=reviewer, event="REVIEW_APPROVED", line=line,
-                   to_state=to_state, detail={
-                       "scopes": scopes, "approved_quantity": values.get("approved_quantity"),
-                       "flagged": line.flagged,
-                       "attention_reason": row["attention_reason"],
-                   })
-            counts["approved" if scopes else "accepted_unchanged"] += 1
+    counts: dict[str, Any] = {"approved": 0, "accepted_unchanged": 0, "write": None}
+    try:
+        with engine.begin() as conn:
+            _approve_in(conn, shipment_po_id, reviewer=reviewer, fingerprint=fingerprint,
+                        now=now, counts=counts)
+    except IntegrityError:
+        # The one-open-request index refused a second request: another Approve or a
+        # "send again" opened one between our check and our insert. Everything in
+        # this transaction rolled back, verdicts included. Any OTHER integrity error
+        # is a bug, and is raised as one.
+        with engine.connect() as conn:
+            if open_write_request(conn, shipment_po_id) is None:
+                raise
+        raise ReviewRefused(WRITE_RUNNING, 409, title="Already updating NetSuite",
+                            detail="a write request opened concurrently; nothing was saved")
     return counts
+
+
+def _approve_in(conn, shipment_po_id: str, *, reviewer: str, fingerprint: str,
+                now: dt.datetime, counts: dict) -> None:
+    """`approve`'s work, inside the caller's transaction."""
+    if open_write_request(conn, shipment_po_id) is not None:
+        raise ReviewRefused(WRITE_RUNNING, 409, title="Already updating NetSuite",
+                            detail="an open po_writes row exists for this PO")
+    view = _load_for_decision(conn, shipment_po_id, fingerprint)
+    if not view.can_approve:
+        raise ReviewRefused(
+            "There's nothing on this PO to approve. Reload the page to see why.", 409,
+            detail="; ".join(f"{ln.label}: {ln.block_reason or ln.state}"
+                             for ln in view.excluded) or "nothing to approve")
+    for line in view.covered:
+        row = line.row
+        values: dict[str, Any] = {"human_verdict": "ACCEPTED", "verdict_by": reviewer,
+                                  "verdict_at": now, "updated_at": now}
+        scopes = []
+        if line.disposition == "approve":
+            # ALWAYS the quantity scope, even when the figure already matches
+            # NetSuite. A flagged (NEEDS_ATTENTION) line can carry a correct
+            # number; approving it without a scope left it NEEDS_ATTENTION with a
+            # verdict -- off the queue, never approved. APPROVED means "a human
+            # approved at least one scope", so this line gets one.
+            values.update(approved_quantity=row["proposed_quantity"],
+                          quantity_approved_by=reviewer, quantity_approved_at=now,
+                          quantity_write_status="APPROVED")
+            scopes.append("QUANTITY")
+        to_state = sc.STATE_APPROVED if scopes else row["state"]
+        if to_state != row["state"]:
+            sc.assert_transition(conn, row["state"], to_state)
+            values["state"] = to_state
+        conn.execute(proposed_changes.update().where(proposed_changes.c.id == row["id"])
+                     .values(**values))
+        _audit(conn, now=now, reviewer=reviewer, event="REVIEW_APPROVED", line=line,
+               to_state=to_state, detail={
+                   "scopes": scopes, "approved_quantity": values.get("approved_quantity"),
+                   "flagged": line.flagged,
+                   "attention_reason": row["attention_reason"],
+               })
+        counts["approved" if scopes else "accepted_unchanged"] += 1
+    if counts["approved"]:
+        counts["write"] = _open_request(conn, shipment_po_id, reviewer=reviewer)
 
 
 def clean_reject_reason(reason: str) -> str:
@@ -611,6 +651,13 @@ RESULT_GROUPS = (
     ("confirmed", "Confirmed: NetSuite already had the approved figure"),
     ("refused", "Refused, nothing written"),
     ("failed", "Not written: something went wrong"),
+    # A line of a request that is running now, with no attempt recorded yet. Without
+    # this group it read "Approved, not sent yet" -- exactly what a write that never
+    # started reads -- which is the confusion the write-started marker exists to end.
+    ("sending", "Being sent to NetSuite now"),
+    # A line of a request whose update started and did not finish (its claim expired
+    # with nothing recorded): it may or may not have changed in NetSuite.
+    ("unfinished", "Not confirmed: the update stopped before it finished"),
     ("not_sent", "Approved, not sent to NetSuite yet"),
     ("excluded", "Left as they are: can't be changed here"),
     ("given_up", "Left as they are: you stopped trying"),
@@ -621,6 +668,12 @@ RESULT_GROUPS = (
 #: Shown when an attempt's own sentence is missing. Never the raw error: that is
 #: in the write history, behind the scenes.
 NO_MESSAGE = "Not written. The details are in the tool's write history."
+#: An approved line with no attempt, no refusal on record and no request running.
+#: `write_status` keys "never started" on this exact sentence.
+NOT_SENT_YET = "Approved, but not sent to NetSuite yet."
+SENDING = "Being sent to NetSuite now."
+UNFINISHED = ("The update stopped before it finished, so this line may or may not "
+              "have changed. Check it in NetSuite before sending it again.")
 
 
 @dataclass
@@ -651,10 +704,27 @@ def write_results(conn, shipment_po_id: str) -> list:
     reachable from the PO. Why an approved line was not sent at all (refused before
     NetSuite was contacted) comes from its latest `QUANTITY_WRITE_NOT_SENT` audit
     event, so it survives a restart too (2026-11-04; it used to be held in memory).
+
+    **The write request changes what "no attempt yet" means** (migration 0019),
+    judged by the database's clock. While a request runs, or will be started
+    again, such a line is BEING SENT, not "not sent yet". Once the request has
+    stopped -- expired at the cap, or finished FAILED -- it is UNFINISHED: it may
+    have changed in NetSuite. A lost dispatch leaves it "not sent yet".
     """
     view = load_po(conn, shipment_po_id)
     if view is None:
         return []
+    request = open_write_request(conn, shipment_po_id)
+    if request is None:
+        last = _latest_finished_request(conn, shipment_po_id)
+        pending_group = ("unfinished" if last is not None and last["finish_reason"] == "FAILED"
+                         else None)
+    elif _running(request) or (request["expired"] and request["claim_count"] < wr.MAX_CLAIMS):
+        pending_group = "sending"
+    elif request["lost_dispatch"]:
+        pending_group = None
+    else:
+        pending_group = "unfinished"
     ids = [ln.row["id"] for ln in view.shown_lines]
     written = {ln.row["id"] for ln in view.shown_lines if ln.row["state"] == sc.STATE_WRITTEN}
     latest: dict = {}
@@ -709,9 +779,12 @@ def write_results(conn, shipment_po_id: str) -> list:
                                   "Approved, then left as it is. Nothing was sent to "
                                   "NetSuite for it."))
         elif ln.row["quantity_write_status"] in ("APPROVED", "FAILED"):
-            out.append(ResultLine(ln, "not_sent", ln.row["current_quantity"], new,
-                                  reason[0] if reason is not None
-                                  else "Approved, but not sent to NetSuite yet."))
+            if pending_group is not None and reason is None:
+                out.append(ResultLine(ln, pending_group, ln.row["current_quantity"], new,
+                                      SENDING if pending_group == "sending" else UNFINISHED))
+            else:
+                out.append(ResultLine(ln, "not_sent", ln.row["current_quantity"], new,
+                                      reason[0] if reason is not None else NOT_SENT_YET))
         elif ln.row["human_verdict"] == "REJECTED":
             out.append(ResultLine(ln, "rejected", ln.row["current_quantity"], None,
                                   ln.row["human_verdict_note"] or ""))
@@ -726,8 +799,8 @@ def write_results(conn, shipment_po_id: str) -> list:
     return out
 
 
-#: Literal, not imported: the review app may take `write_po_batch` and nothing else
-#: from the write side (`test_review_app_never_imports_netsuite_client`).
+#: Literal, not imported: the review app may take nothing from the write side
+#: (`test_review_app_never_imports_netsuite_client`).
 NOT_SENT_EVENT = "QUANTITY_WRITE_NOT_SENT"
 
 
@@ -841,6 +914,18 @@ def give_up(engine, shipment_po_id: str, *, reviewer: str, now: dt.datetime) -> 
     pc = proposed_changes
     count = 0
     with engine.begin() as conn:
+        # An open write request is finished GIVEN_UP, naming her, in the same
+        # transaction -- but ONLY if no worker holds it: giving up a running write
+        # would let a new request open beside it (the po_writes rules, schema.py).
+        request = open_write_request(conn, shipment_po_id)
+        if request is not None:
+            if _running(request):
+                raise ReviewRefused(WRITE_RUNNING, 409, title="Already updating NetSuite",
+                                    detail="give-up refused: the request is running")
+            ended = conn.execute(wr.give_up(request["id"], reviewer)).rowcount
+            if ended != 1:
+                raise ReviewRefused(WRITE_RUNNING, 409, title="Already updating NetSuite",
+                                    detail="give-up refused: the request was claimed meanwhile")
         for change_id, _outcome in _unwritten(conn, shipment_po_id):
             row = conn.execute(select(pc).where(pc.c.id == change_id)).mappings().one()
             sc.assert_transition(conn, row["state"], sc.STATE_DISCARDED)
@@ -856,6 +941,226 @@ def give_up(engine, shipment_po_id: str, *, reviewer: str, now: dt.datetime) -> 
             })
             count += 1
     return count
+
+
+# ---------------------------------------------------------------------------
+# Write requests: Approve answers at once, and the write runs apart from it
+# (migration 0019; Deployment Plan section 6.2, the long-Approve decision)
+# ---------------------------------------------------------------------------
+#
+# Every time comparison here is the DATABASE's clock, made in SQL by
+# `write_requests` (Kiko, 2026-12-07). Nothing below compares two timestamps in
+# Python: a reader learns from `open_write_request`'s flags which state a request
+# is in.
+
+#: The result page polls for at most this long, then stops and shows what the
+#: records say. A write is about 11 s; one NetSuite stall makes it a minute or two.
+POLL_LIMIT = dt.timedelta(minutes=5)
+
+#: What `write_status` reports. IN_PROGRESS, DONE, REFUSED and FAILED describe a
+#: write. NOT_STARTED means approved lines nothing is running for, and must never
+#: look like IN_PROGRESS (Deployment Plan section 6.2): it is what a reviewer can
+#: act on, while IN_PROGRESS is what she waits for. NOTHING: no write was asked for.
+IN_PROGRESS, DONE, REFUSED, FAILED, NOT_STARTED, NOTHING = (
+    "in_progress", "done", "refused", "failed", "not_started", "nothing")
+
+WRITE_RUNNING = ("NetSuite is already being updated for this PO, so nothing was "
+                 "saved. This page shows the outcome when it's done.")
+
+_NUMBER_WORDS = {1: "once", 2: "twice", 3: "three times", 4: "four times"}
+
+#: A request finished FAILED at the cap. Plain about all three things (Kiko,
+#: 2026-12-07): how many times it was tried, that it has stopped, and that nothing
+#: more will happen automatically.
+CAPPED_MESSAGE = (
+    f"The tool tried to update NetSuite {_NUMBER_WORDS[wr.MAX_CLAIMS]} and stopped. "
+    "Nothing more will happen automatically. Some lines may have changed in NetSuite "
+    "and some may not, so check this PO's lines in NetSuite, and let Kiko know, "
+    "before sending anything again.")
+
+
+@dataclass(frozen=True)
+class WriteRequest:
+    """One request to write a PO's approved lines, as handed to the dispatcher. It
+    carries no claim: the worker takes the first one (Kiko, 2026-12-07), so that
+    `claimed_at` says whether a worker has picked the request up."""
+
+    id: str
+    shipment_po_id: str
+
+
+def open_write_request(conn, shipment_po_id: str) -> Optional[dict]:
+    """
+    The PO's open request, if any (the index allows one), with flags saying, by the
+    database's clock, where it stands: `live` (a worker holds it), `waiting`
+    (unclaimed, and young enough to be on its way), `lost_dispatch` (unclaimed, and
+    too old for that), `expired` (a claim lapsed), and `db_now`.
+    """
+    row = conn.execute(
+        select(po_writes, *wr.flags())
+        .where(po_writes.c.shipment_po_id == shipment_po_id).where(wr.OPEN)
+    ).mappings().first()
+    return dict(row) if row is not None else None
+
+
+def _latest_finished_request(conn, shipment_po_id: str) -> Optional[dict]:
+    row = conn.execute(
+        select(po_writes).where(po_writes.c.shipment_po_id == shipment_po_id)
+        .where(po_writes.c.finished_at.is_not(None))
+        .order_by(po_writes.c.finished_at.desc(), po_writes.c.started_at.desc())
+        .limit(1)
+    ).mappings().first()
+    return dict(row) if row is not None else None
+
+
+def has_write_request(conn, shipment_po_id: str) -> bool:
+    return conn.execute(
+        select(po_writes.c.id).where(po_writes.c.shipment_po_id == shipment_po_id).limit(1)
+    ).first() is not None
+
+
+def _running(request: dict) -> bool:
+    """A worker holds it, or it is on its way to one: nothing else may start."""
+    return bool(request["live"] or request["waiting"])
+
+
+def _open_request(conn, shipment_po_id: str, *, reviewer: str) -> WriteRequest:
+    """Open a request, UNCLAIMED, in the CALLER's transaction. Approve opens it with
+    the verdicts, so a crash between the two cannot leave an approved PO with no
+    marker. `started_at` is the database's clock."""
+    request = WriteRequest(sc.new_id(), shipment_po_id)
+    conn.execute(wr.open_request(request.id, shipment_po_id, reviewer))
+    return request
+
+
+def request_write(engine, shipment_po_id: str, *, reviewer: str) -> WriteRequest:
+    """
+    "Send again": a request for the caller to dispatch. Nothing is sent here, and
+    nothing is claimed -- the worker does that.
+
+    - **Running** (a worker holds it, or it is on its way): refused. Two writes for
+      one PO must never run at once.
+    - **Open, nobody holds it, under the cap** (a lost dispatch, or an expired
+      claim): that SAME request, dispatched again. The worker takes it over.
+    - **Open and expired at the cap:** finished FAILED, if the sweeper has not
+      already, then a NEW request -- a person's "send again" is the one thing
+      allowed to follow the cap (the po_writes rules).
+    - **None open:** a new request, if any line is worth sending again.
+    """
+    nothing_to_send = False
+    try:
+        with engine.begin() as conn:
+            request = open_write_request(conn, shipment_po_id)
+            if request is not None:
+                if _running(request):
+                    raise ReviewRefused(WRITE_RUNNING, 409, title="Already updating NetSuite",
+                                        detail="send-again refused: the request is running")
+                if request["claim_count"] < wr.MAX_CLAIMS:
+                    return WriteRequest(request["id"], shipment_po_id)
+                if conn.execute(wr.fail_at_cap(request["id"])).rowcount != 1:
+                    raise ReviewRefused(WRITE_RUNNING, 409, title="Already updating NetSuite",
+                                        detail="send-again refused: the request moved meanwhile")
+                logger.error("write request %s for shipment_po %s finished FAILED at the cap "
+                             "(%d claims); a person's send-again opens a new one",
+                             request["id"], shipment_po_id, wr.MAX_CLAIMS)
+            if retryable_count(conn, shipment_po_id) == 0:
+                # Refused AFTER this transaction commits, not inside it: raising here
+                # would roll back a FAILED finish at the cap (code review, 2026-12-07).
+                nothing_to_send = True
+            else:
+                return _open_request(conn, shipment_po_id, reviewer=reviewer)
+    except IntegrityError:
+        with engine.connect() as conn:
+            if open_write_request(conn, shipment_po_id) is None:
+                raise
+        raise ReviewRefused(WRITE_RUNNING, 409, title="Already updating NetSuite",
+                            detail="a write request opened concurrently; nothing was saved")
+    assert nothing_to_send
+    raise ReviewRefused("There's nothing on this PO to send again. Reload the page to see "
+                        "where each line stands.", 409,
+                        detail="no approved, unwritten, unrefused line")
+
+
+@dataclass
+class WriteStatus:
+    """What the result page shows at its top, and what `/po/{id}/status` returns."""
+
+    state: str
+    message: str
+    started_at: Optional[dt.datetime] = None
+    elapsed_s: Optional[int] = None
+    #: Whether the page should keep asking: true while the records can still change
+    #: without her doing anything (a write running, or one the sweeper will retry).
+    polling: bool = False
+
+    def as_json(self) -> dict:
+        return {"state": self.state, "message": self.message, "elapsed_s": self.elapsed_s,
+                "polling": self.polling,
+                "started_at": self.started_at.isoformat() if self.started_at else None}
+
+
+def write_status(conn, shipment_po_id: str) -> WriteStatus:
+    """
+    Where the PO's write stands, from `po_writes` and `write_attempts` alone, so a
+    reload, a lost poll or a restart all read the same thing.
+
+    An open request decides while there is one:
+    - a worker holds it, or it is on its way: IN_PROGRESS;
+    - its dispatch was lost: NOT_STARTED, and the sweeper will hand it on;
+    - its claim expired under the cap: IN_PROGRESS, being started again;
+    - its claim expired at the cap: FAILED (the sweeper is about to record it).
+
+    With none open, a request finished FAILED decides; then the lines' outcomes,
+    except that approved lines nothing was ever started for are NOT_STARTED first.
+    """
+    request = open_write_request(conn, shipment_po_id)
+    if request is not None:
+        started, attempt = request["started_at"], request["claim_count"]
+        elapsed = max(0, int((request["db_now"] - started).total_seconds()))
+        if request["live"]:
+            again = ("" if attempt <= 1 else
+                     f" It was interrupted before, so this is attempt {attempt} of "
+                     f"{wr.MAX_CLAIMS}.")
+            return WriteStatus(IN_PROGRESS, "Updating NetSuite." + again, started, elapsed,
+                               polling=True)
+        if request["waiting"]:
+            return WriteStatus(IN_PROGRESS, "Starting the update to NetSuite.", started,
+                               elapsed, polling=True)
+        if request["lost_dispatch"]:
+            return WriteStatus(NOT_STARTED, "Your approval is saved, but the update to "
+                               "NetSuite hasn't started. The tool tries again automatically "
+                               "within a few minutes, or you can send the lines now.",
+                               started, elapsed, polling=True)
+        if attempt < wr.MAX_CLAIMS:
+            return WriteStatus(IN_PROGRESS, f"The update to NetSuite was interrupted (attempt "
+                               f"{attempt} of {wr.MAX_CLAIMS}). The tool is starting it "
+                               "again automatically.", started, elapsed, polling=True)
+        return WriteStatus(FAILED, CAPPED_MESSAGE, started)
+
+    last = _latest_finished_request(conn, shipment_po_id)
+    if last is not None and last["finish_reason"] == "FAILED":
+        return WriteStatus(FAILED, CAPPED_MESSAGE, last["started_at"])
+    results = write_results(conn, shipment_po_id)
+    # "Never started" only where no request was EVER opened for the PO (lines
+    # approved before migration 0019). After a request has run, an approved line with
+    # nothing on record is a write that did not account for it -- a failure to show,
+    # never "no update was started" (code review, 2026-12-07).
+    unaccounted = sum(1 for r in results if r.group == "not_sent" and r.message == NOT_SENT_YET)
+    groups = {r.group for r in results}
+    if unaccounted and not has_write_request(conn, shipment_po_id):
+        return WriteStatus(NOT_STARTED, f"{unaccounted} approved line"
+                           f"{'s' if unaccounted != 1 else ''} "
+                           f"{'have' if unaccounted != 1 else 'has'} not been sent to "
+                           "NetSuite: no update was started for them. You can send them below.")
+    if "failed" in groups or "unfinished" in groups or unaccounted:
+        return WriteStatus(FAILED, "Some lines weren't written to NetSuite. They're listed "
+                           "below with what went wrong, and can be sent again.")
+    if "refused" in groups or "not_sent" in groups:
+        return WriteStatus(REFUSED, "Some lines were refused, so nothing was written for "
+                           "them. Each is listed below with the reason.")
+    if groups & {"written", "already_present", "confirmed"}:
+        return WriteStatus(DONE, "NetSuite has been updated for this PO.")
+    return WriteStatus(NOTHING, "")
 
 
 # ---------------------------------------------------------------------------

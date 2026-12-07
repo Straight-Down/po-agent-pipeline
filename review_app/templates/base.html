@@ -200,28 +200,63 @@
 </main>
 </div>
 <script>
-/* A form marked data-writes updates NetSuite while the page waits: about ten
-   seconds, and several minutes if NetSuite times out (it retries before giving
-   up). So the page says what is happening instead of looking frozen, and the
-   button cannot be pressed twice. */
+/* A form marked data-writes saves a decision that starts a NetSuite update. It
+   answers at once now (Deployment Plan section 6.2), so all it needs is a button
+   that cannot be pressed twice. */
 (function () {
-  var stages = [
-    [0, "Updating NetSuite. This usually takes about ten seconds. Please keep this page open."],
-    [20000, "Still waiting for NetSuite, which is slower than usual right now. This can take a minute or two. Please keep this page open."],
-    [75000, "NetSuite is taking much longer than usual. The tool keeps trying for a few more minutes, then shows you which lines were changed and which weren't. Closing this page won't undo anything already written."]
-  ];
   document.querySelectorAll("form[data-writes]").forEach(function (form) {
     form.addEventListener("submit", function () {
       var button = form.querySelector("button[type=submit]");
-      var status = form.querySelector(".working");
-      if (button) { button.disabled = true; button.textContent = "Updating NetSuite…"; }
-      if (!status) { return; }
-      status.hidden = false;
-      stages.forEach(function (stage) {
-        setTimeout(function () { status.textContent = stage[1]; }, stage[0]);
-      });
+      if (button) { button.disabled = true; button.textContent = "Saving…"; }
     });
   });
+})();
+/* The result page of a write in progress polls the PO's status. Each poll is a
+   short request, so none has to outlive Azure's response limit, and a lost poll
+   costs nothing: the next one asks again. When the write is no longer in
+   progress the page reloads, and the server shows the outcome line by line. It
+   stops polling after data-poll-limit seconds and says so, rather than poll
+   forever. The wording follows how long the write has been running, from the
+   server, so a reload mid-write keeps the right sentence. */
+(function () {
+  /* Only a status box whose records can still change on their own carries a URL
+     to poll: a write in progress, or a lost dispatch the sweeper will hand on. The
+     page reloads when the state differs from the one it was drawn with. */
+  var box = document.querySelector(".write-status[data-status-url]");
+  if (!box) { return; }
+  var drawn = box.getAttribute("data-write-status");
+  var stages = [
+    [0, "This usually takes about ten seconds."],
+    [20, "NetSuite is slower than usual right now. This can take a minute or two."],
+    [75, "NetSuite is taking much longer than usual. The tool keeps trying for a few more minutes, then shows which lines changed and which didn't. Leaving this page won't stop or undo the update."]
+  ];
+  var url = box.getAttribute("data-status-url");
+  var limit = Number(box.getAttribute("data-poll-limit")) * 1000;
+  var elapsed = Number(box.getAttribute("data-elapsed"));
+  var stage = box.querySelector(".stage");
+  var opened = Date.now();
+  function say(seconds) {
+    var text = stages[0][1];
+    stages.forEach(function (s) { if (seconds >= s[0]) { text = s[1]; } });
+    if (stage) { stage.textContent = text; }
+  }
+  function poll() {
+    if (Date.now() - opened > limit) {
+      if (stage) { stage.textContent = "This is taking much longer than it should, so this page has stopped checking. Reload it to see where each line stands, and let Kiko know."; }
+      return;
+    }
+    fetch(url, { cache: "no-store", headers: { "Accept": "application/json" } })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (s) {
+        if (s && s.state && s.state !== drawn) { window.location.reload(); return; }
+        if (s && typeof s.elapsed_s === "number") { elapsed = s.elapsed_s; }
+        say(elapsed);
+        setTimeout(poll, 2000);
+      })
+      .catch(function () { setTimeout(poll, 2000); });
+  }
+  say(elapsed);
+  setTimeout(poll, 1000);
 })();
 </script>
 </body>

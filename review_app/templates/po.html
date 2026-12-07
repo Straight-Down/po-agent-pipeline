@@ -186,7 +186,7 @@
     <input type="hidden" name="fingerprint" value="{{ view.fingerprint }}">
     {% if view.can_approve %}
       {% if view.changing %}
-      <p class="plain"><strong>Approving updates NetSuite straight away.</strong>
+      <p class="plain"><strong>Approving saves your decision and starts updating NetSuite straight away.</strong>
       Every line that can be changed is set to its proposed total:
       the quantity the factory says it shipped, not a count of what has arrived.</p>
       {% elif view.writable %}
@@ -202,10 +202,8 @@
       {% endif %}
       <button type="submit">{{ view.approve_label }}</button>
       <p class="muted">There's no undo button. To reverse a change later, edit the quantity back
-      in NetSuite. The page that opens next shows each line's previous quantity.</p>
-      <p class="working" role="status" aria-live="polite" hidden></p>
-      <noscript><p class="muted">Updating NetSuite usually takes about ten seconds, and can take
-      several minutes when NetSuite is slow. Wait for the page to change.</p></noscript>
+      in NetSuite. The page that opens next shows each line's previous quantity,
+      once the update has run.</p>
     {% else %}
       <p class="plain">There's nothing on this PO that can be approved.</p>
       {% for message, count in view.block_explanations %}<p class="plain">{{ message }}</p>{% endfor %}

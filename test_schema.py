@@ -612,6 +612,10 @@ def test_po_write_marker_and_expiring_claim() -> None:
 
     The claim is taken with ONE conditional UPDATE and judged by its rowcount,
     which is the shape the write worker will use (Deployment Plan section 6.2).
+    One difference, on purpose: here "now" is a timestamp the test passes in, so it
+    can move time past an expiry. The worker takes "now" from the DATABASE's clock
+    inside the statement (Kiko, 2026-12-07; the po_writes comment in schema.py).
+    What this test proves is the constraints those statements run against.
     """
     section("po_writes: a write-started marker, one open request per PO, an expiring claim")
     from sqlalchemy import or_, update

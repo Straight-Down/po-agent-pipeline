@@ -1059,18 +1059,32 @@ write_attempts = Table(
 #: so without this row "in progress" and "never started" read the same -- and
 #: "send again" would be offered for a write that is running.
 #:
+#: **`claimed_at` says whether a worker has it** (Kiko, 2026-12-07; no new column).
+#: Approve opens the request UNCLAIMED. `claimed_at IS NULL` means Approve created
+#: the request and no worker has picked it up yet; `claimed_at` set means a worker
+#: has it. That is the distinction the status endpoint needs, so the marker is
+#: `started_at` plus `claimed_at`, and nothing else.
+#:
 #: **The claim is the lock.** The invocation that performs the write takes it
 #: with ONE conditional UPDATE -- set `claim_token`, `claimed_at`,
 #: `claim_expires_at` and `claim_count + 1` WHERE `finished_at IS NULL AND
 #: claim_count < 4 AND (claim_token IS NULL OR claim_expires_at <= now)` -- and
 #: writes only if that touched one row. A queue redelivery, or a second click,
 #: finds the claim held and stops. The idempotency key cannot do this job:
-#: `write_po_batch` mints a fresh one per PATCH request. **The FIRST claim may be
-#: taken by whatever opens the request** -- Approve, in the same transaction as the
-#: verdicts and the marker (Kiko, 2026-12-07) -- and handed to the dispatched worker
-#: with its token, so the claim is held from the moment the request exists. If that
-#: dispatch fails, the opener releases the claim (back to `claim_count` 0, fenced on
-#: its token), leaving the never-claimed, re-dispatchable state below.
+#: `write_po_batch` mints a fresh one per PATCH request. **The worker takes the
+#: first claim, never the code that opens the request** (Kiko, 2026-12-07,
+#: superseding the same day's "Approve takes the first claim with the marker"): a
+#: claim taken by Approve would set `claimed_at` before any worker had the request,
+#: and "picked up" could no longer be told from "not yet".
+#:
+#: **Expiry is judged by the database's clock** (Kiko, 2026-12-07). Every "now" in
+#: these rules -- in the claim, the takeover, the FAILED and GIVEN_UP fences, and
+#: in computing `claim_expires_at` and `claimed_at` -- is the database server's
+#: own UTC time function, evaluated INSIDE the conditional statement
+#: (`SYSUTCDATETIME()` on SQL Server; SQLite's equivalent in local runs). Never a
+#: timestamp computed in the application and sent along: workers on different
+#: instances cannot be trusted to agree with each other, but they all agree with
+#: the database.
 #:
 #: **The expiry is what stops a write that died mid-flight deadlocking the PO.** A
 #: worker killed mid-write never releases its claim; once `claim_expires_at` has
@@ -1097,8 +1111,10 @@ write_attempts = Table(
 #:   write still runs -- the case this table exists to prevent.
 #: - **A request opened but never claimed is re-dispatchable** (Kiko, 2026-12-07).
 #:   `finished_at IS NULL AND claim_token IS NULL` with `started_at` older than the
-#:   dispatch threshold means the dispatch was lost: the enqueue failed, or the
-#:   invocation died between the commit and the enqueue. The expiry never rescues
+#:   dispatch threshold (judged by the database's clock, like expiry) means the
+#:   dispatch was lost: the task or thread never started, or the process died
+#:   between the commit and the hand-over. Younger than the threshold, it is simply
+#:   waiting to be picked up. The expiry never rescues
 #:   it, because nothing was claimed. Dispatch it AGAIN: do not open a second
 #:   request (the index refuses one) and do not finish it. Re-dispatching is safe,
 #:   because the worker still has to take the claim. The threshold is set with the
@@ -1121,9 +1137,9 @@ write_attempts = Table(
 #:   queue message is gone): the next worker takes the claim over, while
 #:   `claim_count < 4`. At 4 the sweeper finishes it FAILED as above. Without this,
 #:   such a request blocks its PO with nothing to move it on but a person's GIVEN_UP.
-#: - **One clock decides expiry.** Workers on different instances compare
-#:   `claim_expires_at` with "now"; take both from the same source (the database
-#:   server's UTC time, or a single documented rule), or clock skew moves expiry.
+#: - **One clock decides expiry: the database's** (decided 2026-12-07, above).
+#:   Workers on different instances compare `claim_expires_at` with "now"; with
+#:   two sources of "now", clock skew moves expiry.
 #: - **A clean failure finishes; it does not release.** A worker that ran to its
 #:   end records each line in write_attempts and sets COMPLETED, even if every line
 #:   failed. COMPLETED means the worker finished, not that the writes succeeded;

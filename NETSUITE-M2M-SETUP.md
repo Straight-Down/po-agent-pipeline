@@ -216,6 +216,11 @@ NS_CERTIFICATE_ID=<Certificate ID from Step 5>
 
 `NS_PRIVATE_KEY_PATH` is already correct. `.env` is gitignored.
 
+**In hosting, set `NS_PRIVATE_KEY_PEM` instead of `NS_PRIVATE_KEY_PATH`** (a Key
+Vault reference holding the key's PEM text; there is no key file on a Function
+instance). Exactly one of the two may be set; both is refused at start-up. A
+value whose line breaks were stored as literal `\n` is accepted.
+
 **Edit `.env` directly — these values do not go in chat.** They are identifiers
 rather than secrets (the private key is the secret, and it never moves), so
 pasting one is not an incident. The reason is durability, not sensitivity: **a

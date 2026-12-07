@@ -243,7 +243,7 @@ Nothing is lost either way: both rows persist, and `SUPERSEDED` is a state chang
 
 ## 13. Retention: where the bytes live, and the purge story
 
-**What accumulates.** `attachments.stored_uri` points at real vendor documents. These contain **supplier unit prices, MID codes, bank details on payment requests, named inspectors, and customer contact details** — third-party commercial data, some of it personal. The `attachments` row itself holds only the hash, size, classification and a pointer; **the bytes are never stored in the database.**
+**What accumulates.** `attachments.stored_uri` points at real vendor documents (a store key since 2026-12-07: in the local folder or the Azure Blob container, `attachment_store`). These contain **supplier unit prices, MID codes, bank details on payment requests, named inspectors, and customer contact details** — third-party commercial data, some of it personal. The `attachments` row itself holds only the hash, size, classification and a pointer; **the bytes are never stored in the database.**
 
 **Where they live.** Development: a local directory outside the OneDrive-synced project folder, alongside the private key and API key (`%USERPROFILE%\.po-agent\`). Production (Phase 4): Azure Blob Storage, private container, same subscription as the Function App, with the connection string in Key Vault rather than in `.env`.
 

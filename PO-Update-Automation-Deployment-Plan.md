@@ -47,6 +47,32 @@
 
 ## 2. What has to change in the code
 
+**Built 2026-12-07 (branch `portability`), locally and behind settings.** Five of the items below are done. The local command-line paths still work unchanged.
+- **Attachment storage (§2.3).** `attachment_store.py` provides one interface over a local folder (`LocalStore`) or an Azure Blob container (`AzureBlobStore`, reached by a container SAS URL). Both use the same `<sha[:2]>/<sha><suffix>` layout. `PO_AGENT_ATTACHMENT_STORE` names the store.
+  - `attachments.stored_uri` records that store-relative key from now on. Rows written earlier, holding absolute paths, still read through `LocalStore`.
+  - The poller writes keys.
+  - `extract_pending` fetches each message's files after `--limit` is applied, into a per-run temporary folder deleted at the end. A missing blob fails that message only.
+  - The review app's `/source/` reads through the store, verifies the SHA-256 and serves exactly those bytes. That closes the check-then-serve race in §2.2.
+  - With no store configured and no local default given, the setting refuses rather than fall back to a home directory.
+- **Certificates from settings (§2.3).** `NS_PRIVATE_KEY_PEM`, `GRAPH_CERT_PEM` and `GRAPH_CERT_PUBLIC_PEM` are alternatives to the three file paths.
+  - Exactly one source per item; both, or neither, is refused.
+  - The Graph pair-and-thumbprint validation runs unchanged on the text.
+  - A value whose newlines were stored as `\n` is accepted.
+  - The text never appears in a `repr`.
+- **The unrecorded-writes record as an append blob (§5).** `PO_AGENT_UNRECORDED_WRITES` may be an https append-blob URL with a SAS. `write_path` appends through `config.append_unrecorded_write`, and the review app's banner reads through `config.read_unrecorded_writes`.
+  - The blob is created on first use, and unparseable lines are kept.
+  - A record that can't be read shows as an entry, so the banner still appears.
+  - The SAS is masked by its shape (`sig=`) in every log line and on the page.
+- **`PO_AGENT_POLL_SINCE` (§2.4).** It is read by `config.poll_since_setting`, and `poller.scheduled_poll` (the timer's entry point) and `poller.main` act on it.
+  - It applies only when no watermark exists; with a watermark it is ignored, as tested by the window actually read.
+  - With no watermark and no setting, nothing is read and an ERROR is logged.
+- **A per-user CSRF token (§2.2).** The token is an HMAC of the reviewer's identity under `PO_AGENT_CSRF_KEY`, at least 32 characters, so it holds across instances and restarts.
+  - With no key set, the app uses a per-process random key, which is local only.
+  - "Hosted" is inferred from an https attachment store or record: either one without a key refuses to start. A hosted instance on a mounted path (Azure Files) would not be recognised, so hosting must use the https store and record, as §2.3 and §5 specify, or set `PO_AGENT_CSRF_KEY` regardless.
+  - The identity is the configured reviewer until Easy Auth lands (§4.3).
+
+**Not built:** `function_app.py`, Easy Auth and the identity in §4, the pool settings in §2.5, the `print`-to-log changes in §2.4, and the banner-clearing decision.
+
 The library code (`poller.poll_once`, `extract_pending.extract_pending`, `ingest`, `matcher`, `write_path`, `review_app.app.create_app`) is already shaped as functions with explicit inputs. Most of the work is a thin hosting layer, plus removing the assumptions listed below. **The local command-line paths stay working throughout:** development, tests and the run databases keep using them (§8).
 
 ### 2.1 Entry points
@@ -73,6 +99,7 @@ The library code (`poller.poll_once`, `extract_pending.extract_pending`, `ingest
   - `create_app` mints `secrets.token_urlsafe(32)` at start-up and checks every POST against it (`review_app/app.py`).
   - On Flex, a page served by one instance can be posted to another, and a restart invalidates every open page.
   - **Change:** derive the token as an HMAC of the signed-in user's object id under a key held in Key Vault (`PO_AGENT_CSRF_KEY`, new). It is then stable across instances and restarts, and bound to the person.
+  - **Built 2026-12-07, half of it:** the token is the HMAC of `identity(request)` under `PO_AGENT_CSRF_KEY`, so it survives instances and restarts. Until Easy Auth lands (§4.3), `identity` returns the configured reviewer, so the token is bound to that configured name, not yet to a signed-in person. Swapping `identity` for the Easy Auth object id is the remaining change, and every attribution (verdicts, write requests, give-up, the token) already reads that one function. An app with an https store or record and no key refuses to start.
   - The alternative, capping the HTTP group at one instance, is allowed (the lowest maximum is 1). But Microsoft warns that HTTP apps capped below 40 throttle under load. It is not needed if the token is fixed.
 - **Remove the 127.0.0.1-only guard in hosting, and keep it locally.** `review_app/__main__.py` binds to loopback because "no auth exists". In hosting that reason is replaced by §4. **The hosted app must refuse to serve any request unless identity mode is on** (§4.4).
 - **Cold starts.** With zero always-ready instances, the first page after an idle spell starts an instance, and one Q&A thread reports intermittent 503s on the Entra sign-in callback on Flex. **DECISION (Kiko):** one always-ready instance for the HTTP group (a small standing cost), or accept a slow first page. Recommendation: start at zero, and add one if the sign-in 503s appear.

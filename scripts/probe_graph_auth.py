@@ -97,8 +97,9 @@ def load_real_credentials():
             ("GRAPH_TENANT_ID", cfg.tenant_id),
             ("GRAPH_CLIENT_ID", cfg.client_id),
             ("GRAPH_MAILBOX", cfg.mailbox),
-            ("GRAPH_CERT_PATH", cfg.cert_path),
-            ("GRAPH_CERT_PUBLIC_PATH", cfg.cert_public_path),
+            ("GRAPH_CERT_PATH (or GRAPH_CERT_PEM)", cfg.cert_path or cfg.cert_pem),
+            ("GRAPH_CERT_PUBLIC_PATH (or GRAPH_CERT_PUBLIC_PEM)",
+             cfg.cert_public_path or cfg.cert_public_pem),
             ("GRAPH_CERT_THUMBPRINT", cfg.cert_thumbprint),
         )
         if not value
@@ -128,19 +129,20 @@ def step_a_mint_token(cfg) -> str | None:
     # satisfy a rule about our own printing would be over-correction.
     print(f"    tenant  : ...{cfg.tenant_id[-4:]}")
     print(f"    client  : ...{cfg.client_id[-4:]}")
-    print(f"    cert    : {cfg.cert_path.name} (thumbprint {cfg.cert_thumbprint[:8]}...)")
+    source = cfg.cert_path.name if cfg.cert_path else "GRAPH_CERT_PEM"
+    print(f"    cert    : {source} (thumbprint {cfg.cert_thumbprint[:8]}...)")
     print(f"    scope   : {GRAPH_SCOPE}")
 
     app = msal.ConfidentialClientApplication(
         client_id=cfg.client_id,
         authority=f"https://login.microsoftonline.com/{cfg.tenant_id}",
         client_credential={
-            "private_key": cfg.cert_path.read_text(encoding="utf-8"),
+            "private_key": cfg.private_key_text(),
             "thumbprint": cfg.cert_thumbprint,
             # Sent so Entra can match by certificate rather than thumbprint
             # alone; harmless when it matches, and it makes a mismatched pair
             # fail at the token endpoint instead of on the first API call.
-            "public_certificate": cfg.cert_public_path.read_text(encoding="utf-8"),
+            "public_certificate": cfg.public_certificate_text(),
         },
     )
     result = app.acquire_token_for_client(scopes=[GRAPH_SCOPE])

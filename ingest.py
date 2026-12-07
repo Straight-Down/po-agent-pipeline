@@ -312,8 +312,14 @@ def _upsert_attachment(conn, path: Path, classification, now: dt.datetime) -> st
             and classification.doc_type.value == "inspection_report"
         ),
         **_verdict_columns(classification),
-        # Where the bytes live TODAY: the local corpus path. Azure Blob at Phase 4
-        # (rationale section 13). Not a placeholder -- this is the real location.
+        # Reached only for bytes the poller never stored: a direct ingest of local
+        # files (the corpus, a hand-run). A polled attachment already has its row,
+        # holding a STORE KEY (`attachment_store.store_key`), and the branch above
+        # never rewrites `stored_uri` -- so a file `extract_pending` downloaded
+        # into a temporary folder is never recorded as where the bytes live. This
+        # absolute path is the legacy form `attachment_store` still reads:
+        # `materialize` anywhere (re-extraction), `get` only inside the store's
+        # root (the review app serves those bytes to a browser).
         "stored_uri": str(path.resolve()),
         "first_seen_at": now,
     })

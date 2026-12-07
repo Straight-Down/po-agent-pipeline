@@ -27,6 +27,7 @@ from sqlalchemy.exc import IntegrityError
 
 import schema as sc
 import write_requests as wr
+from attachment_store import OutsideStore, StoreError
 from review_app import wording
 from schema import (
     attachments,
@@ -1195,15 +1196,18 @@ def content_disposition(name: Any) -> str:
             f"filename*=UTF-8''{urllib.parse.quote(safe, safe='')}")
 
 
-def resolve_source(conn, change_id: str, blob_root: Path) -> tuple[Path, str]:
+def resolve_source(conn, change_id: str, store) -> tuple[bytes, str]:
     """
-    The file behind ONE proposal, found through that proposal's `source_sha256`
-    and nothing else. Raises ReviewRefused (404/403/409) for every other case.
+    The bytes behind ONE proposal, found through that proposal's `source_sha256`
+    and nothing else, read through the attachment store (a folder, or an Azure
+    container; `attachment_store`). Raises ReviewRefused (404/403/409) for every
+    other case.
 
-    The hash is checked here and the file is streamed afterwards, so bytes swapped
-    in between would be served. Acceptable for a local, single-operator tool whose
-    store has no concurrent writer; revisit if the route is ever reachable from more
-    than one process. The same bytes attached under several names get the
+    **The bytes are hashed, then served -- the same bytes.** The file used to be
+    hashed and then streamed from disk, so bytes swapped in between would have been
+    served; with more than one process reading the store (hosting), that window
+    is real. Now the route serves exactly what was verified (Deployment Plan
+    section 2.2). The same bytes attached under several names get the
     alphabetically first name -- display only; the hash is what is verified.
     """
     sha = conn.execute(select(proposed_changes.c.source_sha256)
@@ -1218,26 +1222,20 @@ def resolve_source(conn, change_id: str, blob_root: Path) -> tuple[Path, str]:
         raise ReviewRefused("The document for this line can't be found. Let Kiko know.", 404,
                             title="Can't open the document",
                             detail=f"no attachments.stored_uri for {sha}")
-    path = Path(stored).resolve()
-    root = Path(blob_root).resolve()
-    if not path.is_relative_to(root):
+    try:
+        data = store.get(stored)
+    except OutsideStore as exc:
         raise ReviewRefused("This document can't be opened. Let Kiko know.", 403,
-                            title="Can't open the document",
-                            detail=f"stored path {path} is outside the blob root {root}")
-    if not path.is_file():
+                            title="Can't open the document", detail=str(exc)) from exc
+    except StoreError as exc:
         raise ReviewRefused("The document for this line can't be found. Let Kiko know.", 404,
-                            title="Can't open the document",
-                            detail=f"{path} does not exist")
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for block in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(block)
-    if digest.hexdigest() != sha:
+                            title="Can't open the document", detail=str(exc)) from exc
+    if hashlib.sha256(data).hexdigest() != sha:
         raise ReviewRefused(
             "This document doesn't match the one that was received, so it won't be "
             "opened. Let Kiko know.", 409, title="Can't open the document",
-            detail=f"sha256 of {path} is not the recorded {sha}")
+            detail=f"sha256 of {stored} is not the recorded {sha}")
     name = conn.execute(select(message_attachments.c.filename)
                         .where(message_attachments.c.content_sha256 == sha)
                         .order_by(message_attachments.c.filename)).scalar()
-    return path, name or path.name
+    return data, name or Path(stored).name

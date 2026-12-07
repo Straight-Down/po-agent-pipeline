@@ -189,7 +189,8 @@ class World:
                                 ).mappings().all()
         return {r["src_size_text"]: dict(r) for r in rows}
 
-    def client(self, unrecorded_writes=None, dispatch=INLINE, now=NOW) -> TestClient:
+    def client(self, unrecorded_writes=None, dispatch=INLINE, now=NOW,
+               **settings_kw) -> TestClient:
         """The app over this world. `dispatch` defaults to `inline_worker`, which
         runs the write before Approve's redirect -- "the worker finished before the
         first poll" -- so a test of what a write DID reads the outcome straight
@@ -197,8 +198,9 @@ class World:
         from review_app.app import create_app
         from review_app.settings import Settings
 
-        settings = Settings(db_url="unused", blob_root=self.tmp, reviewer=REVIEWER,
-                            unrecorded_writes=unrecorded_writes)
+        settings = Settings(db_url="unused", blob_root=self.tmp,
+                            reviewer=settings_kw.pop("reviewer", REVIEWER),
+                            unrecorded_writes=unrecorded_writes, **settings_kw)
         if dispatch is INLINE:
             dispatch = inline_worker(self.engine)
         self.app = create_app(settings, engine=self.engine, now=lambda: now,
@@ -1783,6 +1785,143 @@ def test_the_wording_map_tracks_what_the_matcher_writes() -> None:
           "the escalation reads as information, generated from the counts", many[:60])
     check(one.startswith("1 of the 4 lines on this packing slip was not counted")
           and "It may belong" in one, "and is grammatical for a single line", one[:60])
+
+
+def test_the_csrf_token_is_per_user_not_per_process() -> None:
+    """Deployment Plan section 2.2: on Flex a page served by one instance is posted
+    to another (the spike saw 11 requests land on 9 instances), and a restart used
+    to invalidate every open page. The token is now an HMAC of the reviewer's
+    identity under a configured key."""
+    section("CSRF: one key, any instance; per user; never the key itself")
+    from review_app.settings import SettingsError, csrf_key_from_env
+
+    key = b"k" * 48
+    with _World() as w:
+        w.netsuite("1662")
+        first = w.client(csrf_key=key)
+        token = w.app.state.csrf
+        form = w.form(first, "1662")
+        second = w.client(csrf_key=key)  # another instance, or the same after a restart
+        check(w.app.state.csrf == token and form["csrf_token"] == token,
+              "two instances under one key issue the SAME token for the same reviewer")
+        r = second.post(f"/po/{w.po_id('1662')}/approve", data=form, follow_redirects=False)
+        check(r.status_code == 303, "so a page from one instance can be approved on another",
+              str(r.status_code))
+        check(key.decode() not in token and len(token) == 64,
+              "the token is a digest, not the key")
+        w.client(csrf_key=b"x" * 48)
+        other_key = w.app.state.csrf
+        w.client(csrf_key=key, reviewer="Somebody Else")
+        other_user = w.app.state.csrf
+        check(other_key != token and other_user != token,
+              "a different key, or a different reviewer, gives a different token")
+        r = w.client(csrf_key=b"x" * 48).post(
+            f"/po/{w.po_id('1662')}/give-up", data={"csrf_token": token})
+        check(r.status_code == 403, "and a token under another key is refused")
+        r = w.client(csrf_key=key).post(f"/po/{w.po_id('1662')}/give-up",
+                                        data={"csrf_token": "té" + token[2:]})
+        check(r.status_code == 403,
+              "a forged token with a non-ASCII character is a 403, not a 500", str(r.status_code))
+        try:
+            w.client(attachment_store="https://account.blob.core.windows.net/a?sig=X")
+            started = True
+        except SettingsError:
+            started = False
+        check(not started, "an app configured for Azure storage (hosting) will not start "
+              "without PO_AGENT_CSRF_KEY: a per-process key there breaks across instances")
+
+    import os
+
+    saved = os.environ.get("PO_AGENT_CSRF_KEY")
+    try:
+        os.environ["PO_AGENT_CSRF_KEY"] = "too-short"
+        try:
+            csrf_key_from_env()
+            refused = False
+        except SettingsError:
+            refused = True
+        check(refused, "a configured key too short to be a key is refused, never used")
+        os.environ.pop("PO_AGENT_CSRF_KEY")
+        check(csrf_key_from_env() is None, "unset: None, and the app makes a per-process key")
+    finally:
+        if saved is not None:
+            os.environ["PO_AGENT_CSRF_KEY"] = saved
+
+
+def test_source_documents_come_through_the_store() -> None:
+    """Deployment Plan section 2.3: the review app reads attachment bytes through the
+    store -- a folder or an Azure container -- and serves exactly the bytes it
+    verified against the proposal's SHA-256."""
+    section("source documents: read through the store, verified, then served")
+    import attachment_store as ast_
+    from test_attachment_store import FakeContainer
+
+    with _World() as w:
+        change = w.lines("1662")["S"]
+        container = FakeContainer()
+        azure = ast_.AzureBlobStore(container, where="test container")
+        _sha, key = azure.put(w.doc.read_bytes(), ".xlsx")
+        with w.engine.begin() as conn:
+            conn.execute(sc.attachments.update()
+                         .where(sc.attachments.c.content_sha256 == change["source_sha256"])
+                         .values(stored_uri=key))
+        real = ast_.AzureBlobStore.from_url
+        ast_.AzureBlobStore.from_url = classmethod(lambda cls, url: azure)
+        try:
+            c = w.client(attachment_store="https://account.blob.core.windows.net/a?sig=X",
+                         csrf_key=b"k" * 48)
+            r = c.get(f"/source/{change['id']}")
+            check(r.status_code == 200 and r.content == w.doc.read_bytes(),
+                  "a store KEY is read from the Azure container and served")
+            container.blobs[key] = b"tampered bytes"
+            r = c.get(f"/source/{change['id']}")
+            import html as htmllib
+
+            check(r.status_code == 409
+                  and "doesn't match" in htmllib.unescape(main_text(r.text)),
+                  "a blob whose bytes no longer match the SHA-256 is refused, not served",
+                  str(r.status_code))
+            del container.blobs[key]
+            check(c.get(f"/source/{change['id']}").status_code == 404,
+                  "a blob that has gone is a plain 'can't be found'")
+        finally:
+            ast_.AzureBlobStore.from_url = real
+
+        outside = Path(w.tmp).parent / "outside-the-store.xlsx"
+        outside.write_bytes(w.doc.read_bytes())
+        try:
+            with w.engine.begin() as conn:
+                conn.execute(sc.attachments.update()
+                             .where(sc.attachments.c.content_sha256 == change["source_sha256"])
+                             .values(stored_uri=str(outside)))
+            r = w.client().get(f"/source/{change['id']}")
+            check(r.status_code == 403,
+                  "a legacy path OUTSIDE the local store is refused, even with matching bytes")
+        finally:
+            outside.unlink(missing_ok=True)
+
+
+def test_the_unrecorded_writes_banner_reads_an_append_blob() -> None:
+    section("the unrecorded-writes banner: read from an append blob, its SAS never shown")
+    import config
+    from test_config import _FakeAppendBlob
+
+    url = ("https://account.blob.core.windows.net/unrecorded/writes.jsonl"
+           "?sv=2024-01-01&sig=NOT-A-REAL-SIGNATURE")
+    real = config._append_blob_client
+    _FakeAppendBlob.store = {}
+    config._append_blob_client = _FakeAppendBlob
+    try:
+        config.append_unrecorded_write(url, json.dumps({
+            "reached_netsuite": True, "po": "PO 1662", "line": "18", "new_quantity": 9}))
+        with _World() as w:
+            html = w.client(unrecorded_writes=url, csrf_key=b"k" * 48).get("/").text
+        check("couldn't record" in html and "PO 1662 line 18" in main_text(html),
+              "the banner shows the write the blob records")
+        check("NOT-A-REAL-SIGNATURE" not in html and "SAS redacted" in html,
+              "and the page names the record without its SAS")
+    finally:
+        config._append_blob_client = real
 
 
 #: The ONE thing the review app may take from the write side (RUNBOOK section 11,

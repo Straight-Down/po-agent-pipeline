@@ -192,6 +192,11 @@ GRAPH_CERT_KEY_ID=<Certificate ID from Step 3>
 **Forward slashes in the paths.** Most `.env` readers treat a backslash as an
 escape character and will silently mangle a Windows path.
 
+**In hosting, use `GRAPH_CERT_PEM` and `GRAPH_CERT_PUBLIC_PEM` in place of the
+two paths** (Key Vault references holding the PEM text). Each pair takes exactly
+one source: a path and a PEM for the same item is refused. The key/certificate
+match and the thumbprint check run the same way whichever source is used.
+
 `GRAPH_CLIENT` selects the client and takes **exactly** `mock` or `real`, lower
 case. There is no default, and no input produces `real` by accident — `Real` is
 rejected rather than folded, because this switch decides whether live requests

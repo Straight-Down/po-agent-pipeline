@@ -42,6 +42,8 @@ _GRAPH_VARS = (
     "GRAPH_MAILBOX",
     "GRAPH_CERT_PATH",
     "GRAPH_CERT_PUBLIC_PATH",
+    "GRAPH_CERT_PEM",
+    "GRAPH_CERT_PUBLIC_PEM",
     "GRAPH_CERT_THUMBPRINT",
 )
 
@@ -319,6 +321,290 @@ def test_certificate_validation() -> None:
           "and config.py never mentions it, so it cannot start being read by accident")
     check(not any("key_id" in f for f in GraphConfig.__dataclass_fields__),
           "GraphConfig has no field for it either")
+
+
+def _generated_pair(cn: str = "po-agent test") -> tuple[str, str, str]:
+    """A fresh RSA key, a self-signed certificate for it, and the certificate's SHA-1
+    thumbprint -- so the PEM tests need no `.env` and no real credential."""
+    import datetime as dt
+    import hashlib
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
+    now = dt.datetime.now(dt.timezone.utc)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+            .public_key(key.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(now - dt.timedelta(days=1))
+            .not_valid_after(now + dt.timedelta(days=365)).sign(key, hashes.SHA256()))
+    key_pem = key.private_bytes(serialization.Encoding.PEM,
+                                serialization.PrivateFormat.PKCS8,
+                                serialization.NoEncryption()).decode()
+    cert_pem = cert.public_bytes(serialization.Encoding.PEM).decode()
+    thumb = hashlib.sha1(cert.public_bytes(serialization.Encoding.DER)).hexdigest().upper()
+    return key_pem, cert_pem, thumb
+
+
+def test_graph_certificate_from_settings() -> None:
+    """Deployment Plan section 2.3: in hosting the key and certificate come from
+    settings (Key Vault references), not files -- with the SAME pair-and-thumbprint
+    validation, which found a missing certificate before."""
+    section("Graph certificate: PEM text from settings, validated like the files")
+    import tempfile
+
+    key_pem, cert_pem, thumb = _generated_pair()
+    with env(GRAPH_CLIENT="mock", GRAPH_CERT_PEM=key_pem, GRAPH_CERT_PUBLIC_PEM=cert_pem,
+             GRAPH_CERT_THUMBPRINT=thumb):
+        cfg = GraphConfig.from_env(dotenv_path=None)
+    check(cfg.cert_path is None and cfg.private_key_text() == key_pem
+          and cfg.public_certificate_text() == cert_pem and cfg.cert_not_after is not None,
+          "the pair is read from settings and validated (expiry read)")
+    check("BEGIN" not in repr(cfg) and "cert_pem=<set>" in repr(cfg),
+          "and the repr says only that it is set", repr(cfg)[-60:])
+
+    one_line = key_pem.strip().replace("\n", "\\n")
+    with env(GRAPH_CLIENT="mock", GRAPH_CERT_PEM=one_line, GRAPH_CERT_PUBLIC_PEM=cert_pem,
+             GRAPH_CERT_THUMBPRINT=thumb):
+        cfg = GraphConfig.from_env(dotenv_path=None)
+    check(cfg.private_key_text().startswith("-----BEGIN PRIVATE KEY-----\n"),
+          "a key pasted into a single-line setting, newlines as \\n, still parses")
+
+    other_key, _other_cert, _ = _generated_pair("someone else")
+    with env(GRAPH_CLIENT="mock", GRAPH_CERT_PEM=other_key, GRAPH_CERT_PUBLIC_PEM=cert_pem,
+             GRAPH_CERT_THUMBPRINT=thumb):
+        expect_config_error(lambda: GraphConfig.from_env(dotenv_path=None),
+                            "a key from settings that is not the certificate's pair is refused",
+                            ("GRAPH_CERT_PEM", "not a pair"))
+    with tempfile.TemporaryDirectory() as td:
+        key_file = Path(td) / "graph.key"
+        key_file.write_text(key_pem, encoding="utf-8")
+        with env(GRAPH_CLIENT="mock", GRAPH_CERT_PATH=str(key_file), GRAPH_CERT_PEM=key_pem,
+                 GRAPH_CERT_PUBLIC_PEM=cert_pem, GRAPH_CERT_THUMBPRINT=thumb):
+            expect_config_error(lambda: GraphConfig.from_env(dotenv_path=None),
+                                "a file AND PEM text for one key is refused, naming both",
+                                ("GRAPH_CERT_PATH", "GRAPH_CERT_PEM", "exactly one"))
+        with env(GRAPH_CLIENT="mock", GRAPH_CERT_PATH=str(key_file),
+                 GRAPH_CERT_PUBLIC_PEM=cert_pem, GRAPH_CERT_THUMBPRINT=thumb):
+            cfg = GraphConfig.from_env(dotenv_path=None)
+        check(cfg.cert_path == key_file and cfg.cert_public_pem == cert_pem,
+              "a file for one and PEM text for the other is allowed: one source each")
+    with env(GRAPH_CLIENT="real", GRAPH_CERT_PEM=key_pem, GRAPH_CERT_THUMBPRINT=thumb,
+             GRAPH_TENANT_ID="t", GRAPH_CLIENT_ID="c", GRAPH_MAILBOX="m@example.com"):
+        expect_config_error(lambda: GraphConfig.from_env(dotenv_path=None),
+                            "no public certificate at all names both of its settings",
+                            ("GRAPH_CERT_PUBLIC_PATH", "GRAPH_CERT_PUBLIC_PEM"))
+
+
+def test_netsuite_key_from_settings() -> None:
+    """The NetSuite private key from `NS_PRIVATE_KEY_PEM` (Key Vault) instead of a
+    file: exactly one of the two, never in a repr -- and it really signs."""
+    section("NetSuite key: PEM text from settings signs the client assertion")
+    import jwt
+    from cryptography.hazmat.primitives import serialization
+
+    from netsuite_client import NetSuiteClient, NetSuiteConfig, NetSuiteConfigError
+
+    key_pem, _cert, _thumb = _generated_pair()
+    names = ("NS_ACCOUNT_ID", "NS_CLIENT_ID", "NS_CERTIFICATE_ID", "NS_PRIVATE_KEY_PATH",
+             "NS_PRIVATE_KEY_PEM", "NS_PRIVATE_KEY_PASSPHRASE")
+    saved = {n: os.environ.get(n) for n in names}
+    try:
+        for n in names:
+            os.environ.pop(n, None)
+        os.environ.update(NS_ACCOUNT_ID="1234567-sb1", NS_CLIENT_ID="client",
+                          NS_CERTIFICATE_ID="cert-id", NS_PRIVATE_KEY_PEM=key_pem)
+        cfg = NetSuiteConfig.from_env(dotenv_path=None)
+        check(cfg.private_key_path is None and cfg.private_key_bytes() == key_pem.encode()
+              and "BEGIN" not in repr(cfg) and "private_key_pem" not in repr(cfg),
+              "the key comes from the setting, and the repr never shows it")
+        token = NetSuiteClient(config=cfg)._build_client_assertion(cfg)
+        public = serialization.load_pem_private_key(key_pem.encode(), None).public_key()
+        claims = jwt.decode(token, public, algorithms=[cfg.algorithm],
+                            audience=cfg.token_url)
+        check(claims["iss"] == "client",
+              "and it signs a client assertion that verifies against its public key")
+
+        os.environ["NS_PRIVATE_KEY_PATH"] = __file__
+        try:
+            NetSuiteConfig.from_env(dotenv_path=None)
+            refused = ""
+        except NetSuiteConfigError as exc:
+            refused = str(exc)
+        check("NS_PRIVATE_KEY_PATH" in refused and "NS_PRIVATE_KEY_PEM" in refused,
+              "both set is refused, naming both", refused[:80])
+        for n in ("NS_PRIVATE_KEY_PATH", "NS_PRIVATE_KEY_PEM"):
+            os.environ.pop(n, None)
+        try:
+            NetSuiteConfig.from_env(dotenv_path=None)
+            missing = ""
+        except NetSuiteConfigError as exc:
+            missing = str(exc)
+        check("NS_PRIVATE_KEY_PATH (or NS_PRIVATE_KEY_PEM)" in missing,
+              "neither set names both ways to give it", missing[:80])
+        try:
+            NetSuiteConfig(account_id="a", client_id="c", certificate_id="k")
+            built = True
+        except NetSuiteConfigError:
+            built = False
+        check(not built, "and a config built in code with no key at all is refused too")
+    finally:
+        for n, v in saved.items():
+            if v is None:
+                os.environ.pop(n, None)
+            else:
+                os.environ[n] = v
+
+
+def _not_found(code: str = "BlobNotFound"):
+    """A ResourceNotFoundError carrying Azure's error code, as the SDK raises it."""
+    from azure.core.exceptions import ResourceNotFoundError
+
+    exc = ResourceNotFoundError(f"The specified resource does not exist. ({code})")
+    exc.error_code = code
+    return exc
+
+
+class _FakeAppendBlob:
+    """The three `BlobClient` calls the unrecorded-writes record makes."""
+
+    store: dict = {}
+
+    def __init__(self, url):
+        self.url = url
+
+    def append_block(self, data):
+        if self.url not in self.store:
+            raise _not_found()
+        self.store[self.url] += bytes(data)
+
+    def create_append_blob(self, match_condition=None):
+        # As Azure does it: Put Blob REPLACES an existing blob unless the request
+        # carries `If-None-Match: *` (MatchConditions.IfMissing).
+        from azure.core import MatchConditions
+        from azure.core.exceptions import ResourceExistsError
+
+        if self.url in self.store and match_condition == MatchConditions.IfMissing:
+            raise ResourceExistsError("The specified blob already exists.")
+        self.store[self.url] = b""
+
+    def download_blob(self):
+        if self.url not in self.store:
+            raise _not_found()
+        data = self.store[self.url]
+
+        class _D:
+            def readall(self_inner):
+                return data
+        return _D()
+
+
+def test_unrecorded_writes_as_an_append_blob() -> None:
+    """Deployment Plan section 5: in hosting the unrecorded-writes record is an
+    append blob -- a Function App's disk is neither durable nor shared, and the
+    record must survive exactly the database failure it records."""
+    section("unrecorded writes: an append blob in hosting, a file locally")
+    import tempfile
+
+    url = ("https://account.blob.core.windows.net/unrecorded/unrecorded-writes.jsonl"
+           "?sv=2024-01-01&sp=racw&sig=NOT-A-REAL-SIGNATURE")
+    real = config._append_blob_client
+    _FakeAppendBlob.store = {}
+    config._append_blob_client = _FakeAppendBlob
+    saved = os.environ.get(config.UNRECORDED_WRITES_ENV)
+    try:
+        os.environ[config.UNRECORDED_WRITES_ENV] = url
+        target = config.unrecorded_writes_path()
+        check(target == url and isinstance(target, str),
+              "an https setting is a blob URL, kept as text -- never a Path")
+        check(config.read_unrecorded_writes(target) == [], "no blob yet: no entries")
+        config.append_unrecorded_write(target, '{"po": "PO 1662", "line": "18"}')
+        config.append_unrecorded_write(target, "not json at all")
+        entries = config.read_unrecorded_writes(target)
+        check(entries == [{"po": "PO 1662", "line": "18"}, {"unparsed": "not json at all"}],
+              "the first append creates the blob; both lines are read back, the damaged one "
+              "KEPT as unparsed", str(entries))
+        shown = config.describe_unrecorded_target(target)
+        check("NOT-A-REAL-SIGNATURE" not in shown and shown.endswith("?<SAS redacted>"),
+              "the target as shown on a page or in a log carries no SAS", shown)
+
+        # Two instances, first use: B finds no blob, A then creates it and appends,
+        # then B creates. An unconditional create would wipe A's entry.
+        race_url = url.replace("unrecorded-writes", "race")
+
+        class _LosesTheRace(_FakeAppendBlob):
+            raced = False
+
+            def append_block(self, data):
+                if not _LosesTheRace.raced:
+                    _LosesTheRace.raced = True
+                    self.store[self.url] = b'{"po": "A"}\n'   # instance A, in between
+                    raise _not_found()
+                super().append_block(data)
+        config._append_blob_client = _LosesTheRace
+        config.append_unrecorded_write(race_url, '{"po": "B"}')
+        raced = config.read_unrecorded_writes(race_url)
+        check(raced == [{"po": "A"}, {"po": "B"}],
+              "a second instance's create never replaces a blob that now exists: both "
+              "entries survive a first-use race", str(raced))
+
+        class _Broken(_FakeAppendBlob):
+            def download_blob(self):
+                raise RuntimeError(f"connection refused fetching {url}")
+        config._append_blob_client = _Broken
+        broken = config.read_unrecorded_writes(target)
+        check(len(broken) == 1 and "unparsed" in broken[0]
+              and "NOT-A-REAL-SIGNATURE" not in broken[0]["unparsed"],
+              "a record that cannot be read is an entry (the banner still shows), and an "
+              "error quoting the URL has its SAS masked", broken[0].get("unparsed", "")[:90])
+
+        class _NoContainer(_FakeAppendBlob):
+            def download_blob(self):
+                raise _not_found("ContainerNotFound")
+        config._append_blob_client = _NoContainer
+        wrong = config.read_unrecorded_writes(target)
+        check(len(wrong) == 1 and "unparsed" in wrong[0],
+              "a missing CONTAINER (a wrong URL) is shown as an unreadable record, never as "
+              "'no entries' -- the writer cannot append there either")
+
+        os.environ[config.UNRECORDED_WRITES_ENV] = "http://account.blob.core.windows.net/u/w"
+        try:
+            config.unrecorded_writes_path()
+            refused = False
+        except config.ConfigError:
+            refused = True
+        check(refused, "plain http is refused, never read as a local file name")
+    finally:
+        config._append_blob_client = real
+        if saved is None:
+            os.environ.pop(config.UNRECORDED_WRITES_ENV, None)
+        else:
+            os.environ[config.UNRECORDED_WRITES_ENV] = saved
+
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / "nested" / "unrecorded-writes.jsonl"
+        config.append_unrecorded_write(path, '{"po": "PO 1"}')
+        config.append_unrecorded_write(path, '{"po": "PO 2"}')
+        check(config.read_unrecorded_writes(path) == [{"po": "PO 1"}, {"po": "PO 2"}],
+              "locally it is still a file, created with its folder on first use")
+
+
+def test_poll_since_is_read_in_one_place() -> None:
+    section("PO_AGENT_POLL_SINCE is read by config, and blank means unset")
+    saved = os.environ.get(config.POLL_SINCE_ENV)
+    try:
+        os.environ[config.POLL_SINCE_ENV] = "  2026-12-08T00:00:00Z "
+        check(config.poll_since_setting() == "2026-12-08T00:00:00Z", "set: its text, trimmed")
+        os.environ[config.POLL_SINCE_ENV] = "   "
+        check(config.poll_since_setting() is None, "blank: unset")
+        os.environ.pop(config.POLL_SINCE_ENV)
+        check(config.poll_since_setting() is None, "absent: unset")
+    finally:
+        if saved is not None:
+            os.environ[config.POLL_SINCE_ENV] = saved
 
 
 def test_repr_leaks_nothing() -> None:

@@ -198,7 +198,9 @@ heavily than the code it can read. Known drift, last reviewed 2026-11-18:
   of 2026-11-30, is head as of 2026-11-30: the `po_writes` table, the Approve
   rework's write-started marker and expiring per-PO claim, with its link from
   `write_attempts.po_write_id`; used since 2026-12-07 by the Approve rework below),
-  and eleven test modules. Since Phase 2
+  and twelve test modules. Since 2026-12-07, `attachment_store.py` (attachment
+  bytes in a local folder or an Azure Blob container, one key layout; see the
+  gotcha) and `test_attachment_store.py`. Since Phase 2
   closed on 2026-09-14 it also has the mailbox intake:
   `graph_client.py` (a four-method Graph interface with a mock and a real
   client), `poller.py` (the polling job and the content-addressed attachment
@@ -833,4 +835,38 @@ not as history - a rule without its failure mode gets rationalised away.
   it with a name and a note. Clearing keeps the reason. If recording it fails, it
   falls back to a `poll_error`, never to moving the watermark past a message
   nothing records.
+- **`attachments.stored_uri` is a store KEY, never a path to open** (2026-12-07,
+  `attachment_store`): `<sha[:2]>/<sha><suffix>`, the same in a folder and an Azure
+  container. Read it only through a store: `get`, or `materialize` for parsers. Rows
+  written before then hold absolute paths, and `LocalStore` reads those only inside
+  its root. **The review app's store comes from `Settings` alone,** with
+  `attachment_store` unset meaning exactly `blob_root`. Letting an unset value fall
+  through to the environment silently replaced `--blob-root` with whatever
+  `PO_AGENT_ATTACHMENT_STORE` held; the tests found it. `conftest` points that
+  variable at an empty temp folder, so a test that forgets its store never reads
+  real attachments.
+- **A SAS URL is a secret: print it only through `attachment_store.redact_url`
+  or `config.describe_unrecorded_target`, and free text through
+  `config.redact_sas`.** That masks by the signature's SHAPE (`sig=`), never by its
+  value (the redaction gotcha above). Do not attach `exc_info` to a log line whose
+  exception may quote the URL: the traceback prints the message unredacted.
+  `write_path._surface_unrecorded` logs the redacted message instead, for that
+  reason. The same goes for PEM text (`NS_PRIVATE_KEY_PEM`, `GRAPH_CERT_PEM`): it
+  never appears in a `repr`, and exactly one source per key is allowed.
+- **`PO_AGENT_POLL_SINCE` applies ONLY when no watermark exists** (`poller.scheduled_poll`).
+  `poll_once(since=...)` overrides the watermark on every run. So passing the
+  setting unconditionally would re-read from the cutover moment every hour,
+  silently, because dedup makes the re-read look clean. Test its effect, which is
+  the window `list_messages` was asked for, never its acceptance. With neither a
+  watermark nor the setting, nothing is read and an ERROR is logged. The poller's
+  module body never reads `config` (a test enforces it): `scheduled_poll` takes the
+  value as a REQUIRED argument.
+- **Create the unrecorded-writes append blob CONDITIONALLY**
+  (`match_condition=MatchConditions.IfMissing`, 2026-12-07). Without the condition
+  Put Blob REPLACES an existing blob, so two instances racing their first entry
+  wiped the winner's: the record of a write NetSuite took with no row, lost. The
+  `except ResourceExistsError` beside it is only live because of the condition.
+  `test_unrecorded_writes_as_an_append_blob`'s race check fails on the
+  unconditional call, and its fake replaces like Azure does; do not "fix" the fake
+  to refuse instead.
 - <add the next one here>

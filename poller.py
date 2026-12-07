@@ -18,8 +18,10 @@ identity, so a content-addressed filename makes the store agree with the databas
 by construction. The same PDF arriving twice under two filenames is one file on
 disk, one `attachments` row, and two `message_attachments` rows.
 
-The path goes in `attachments.stored_uri`, which `ingest_shipment` already reads
-paths from -- so nothing downstream had to change to accept mail-sourced bytes.
+The store KEY (`<sha[:2]>/<sha><suffix>`, `attachment_store.store_key`) goes in
+`attachments.stored_uri`; `extract_pending` turns it back into a file for
+`ingest_shipment`, which still takes paths. Rows from before 2026-12-07 hold an
+absolute local path, which the store still reads.
 
 Default location is OUTSIDE this OneDrive-synced folder, for the same reason the
 private keys are: vendor documents carry supplier pricing and named contacts, and
@@ -44,10 +46,8 @@ bare `>`. See `POLL_OVERLAP`.
 from __future__ import annotations
 
 import datetime as dt
-import hashlib
 import json
 import logging
-import os
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -56,6 +56,7 @@ from typing import Optional, Sequence, Union
 from sqlalchemy import select
 
 import graph_client as gc
+from attachment_store import LOCAL_DEFAULT_ROOT, LocalStore, redact_text, store_from_setting
 from schema import attachments, audit_log, message_attachments, messages, poll_state
 
 logger = logging.getLogger(__name__)
@@ -86,8 +87,9 @@ POLL_OVERLAP = dt.timedelta(minutes=5)
 #: and needs no flag.
 EPOCH = dt.datetime(2000, 1, 1, tzinfo=dt.timezone.utc)
 
-#: Bytes live outside the OneDrive-synced project folder, beside the keys.
-DEFAULT_STORE = Path(os.path.expandvars(r"%USERPROFILE%\.po-agent\attachments"))
+#: Bytes live outside the OneDrive-synced project folder, beside the keys. One
+#: definition, shared with `extract_pending` (`attachment_store.LOCAL_DEFAULT_ROOT`).
+DEFAULT_STORE = LOCAL_DEFAULT_ROOT
 
 #: What the poller writes for `attachments.doc_type`. It stores bytes and
 #: classifies nothing; saying 'OTHER' would be recording a conclusion it has no
@@ -95,38 +97,21 @@ DEFAULT_STORE = Path(os.path.expandvars(r"%USERPROFILE%\.po-agent\attachments"))
 UNCLASSIFIED = "UNCLASSIFIED"
 
 
-class BlobStore:
+class BlobStore(LocalStore):
     """
-    Content-addressed file store: the filename IS the content hash.
+    The LOCAL attachment store, defaulting to `DEFAULT_STORE`: content-addressed
+    (the filename IS the content hash), sharded one level on the first two hex
+    characters, written to a temporary name and renamed into place. The logic is
+    `attachment_store.LocalStore`; an Azure Blob container is the same interface
+    (`attachment_store.AzureBlobStore`), and `poll_once` takes either.
 
-    Sharded one level on the first two hex characters, because a single
-    directory holding tens of thousands of files is slow to list on Windows and
-    unpleasant to work with by hand.
-
-    Writes are idempotent by construction -- the same bytes produce the same
-    path -- so a re-poll overwrites nothing and a half-written file from a crash
-    is replaced rather than trusted. The write goes to a temporary name and is
-    renamed into place, so a reader never sees a partial file under a name that
-    claims to be a complete one.
+    `put` returns (sha256, KEY), and the key -- store-relative, never a local path
+    -- is what `attachments.stored_uri` records from 2026-12-07 (Deployment Plan
+    section 2.3).
     """
 
     def __init__(self, root: Union[str, Path, None] = None) -> None:
-        self.root = Path(root) if root else DEFAULT_STORE
-
-    def path_for(self, sha: str, suffix: str = "") -> Path:
-        return self.root / sha[:2] / f"{sha}{suffix}"
-
-    def put(self, data: bytes, suffix: str = "") -> tuple[str, Path]:
-        """Store bytes, return (sha256, path). Existing content is left alone."""
-        sha = hashlib.sha256(data).hexdigest()
-        path = self.path_for(sha, suffix)
-        if path.exists() and path.stat().st_size == len(data):
-            return sha, path
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.part")
-        tmp.write_bytes(data)
-        tmp.replace(path)
-        return sha, path
+        super().__init__(Path(root) if root else DEFAULT_STORE)
 
 
 @dataclass
@@ -313,6 +298,50 @@ def poll_once(
     return report
 
 
+#: The cold-start setting's NAME, for messages (Deployment Plan section 2.4). Its
+#: VALUE is read by `config.poll_since_setting` and handed in: this module reads no
+#: environment variable, and its body does not reach for config.
+POLL_SINCE_ENV = "PO_AGENT_POLL_SINCE"
+
+
+def scheduled_poll(engine, client: gc.GraphClient, mailbox: str, store,
+                   *, poll_since: Optional[str], **kw) -> Optional[PollReport]:
+    """
+    The poll a timer runs: `poll_once`, with the cold start decided by a SETTING
+    instead of a person at a terminal.
+
+    - **A watermark exists:** the poll reads from it, and `poll_since` is IGNORED.
+      `poll_once(since=...)` overrides the watermark on EVERY run, so passing the
+      setting unconditionally would re-read from the cutover moment every hour,
+      silently, because dedup makes the re-read look clean (Deployment Plan
+      section 3.2). Tested by its effect: with a watermark, the window does not
+      move.
+    - **No watermark, `poll_since` set:** the first run starts there.
+    - **No watermark, no setting:** logged at ERROR, and NOTHING is read --
+      fail-closed. It never defaults to the whole mailbox, which holds test mail
+      and the unreadable forwards (Deployment Plan section 8.4). Returns None.
+
+    `poll_since` is REQUIRED, and the caller hands it in --
+    `config.poll_since_setting()`, the value of `PO_AGENT_POLL_SINCE` -- so a
+    caller cannot forget it and get the default silently. None means unset. An
+    unparseable value is an error, never a silent "no boundary".
+    """
+    raw = (poll_since or "").strip()
+    if read_watermark(engine, mailbox) is not None:
+        if raw:
+            logger.info("poll: a watermark exists, so %s is ignored", POLL_SINCE_ENV)
+        return poll_once(engine, client, mailbox, store, since=None, **kw)
+    if not raw:
+        logger.error("poll: no watermark for %s and no %s set: refusing a cold start "
+                     "that would read the whole mailbox. Nothing was read.",
+                     mailbox, POLL_SINCE_ENV)
+        return None
+    since = parse_since(raw)
+    logger.info("poll: first run for %s, starting at %s=%s", mailbox, POLL_SINCE_ENV,
+                since.isoformat())
+    return poll_once(engine, client, mailbox, store, since=since, **kw)
+
+
 def _preview_message(client: gc.GraphClient, envelope: dict) -> MessageOutcome:
     """
     What WOULD be stored, from metadata alone.
@@ -337,7 +366,7 @@ def _preview_message(client: gc.GraphClient, envelope: dict) -> MessageOutcome:
             for a in client.list_attachments(outcome.graph_message_id)
         ]
     except Exception as exc:  # noqa: BLE001
-        outcome.error = f"{type(exc).__name__}: {exc}"[:1000]
+        outcome.error = redact_text(f"{type(exc).__name__}: {exc}")[:1000]
     return outcome
 
 
@@ -417,7 +446,7 @@ def _handle_message(engine, client, store, mailbox, envelope, now) -> MessageOut
             logger.error("poll: message %s failed: %s", graph_id, outcome.error)
             _record_failure(engine, mailbox, graph_id, envelope, received, now, outcome.error)
     except Exception as exc:  # noqa: BLE001 -- a failure here is data, not a crash
-        outcome.error = f"{type(exc).__name__}: {exc}"[:1000]
+        outcome.error = redact_text(f"{type(exc).__name__}: {exc}")[:1000]
         logger.warning("poll: message %s failed: %s", graph_id, outcome.error)
         _record_failure(engine, mailbox, graph_id, envelope, received, now, outcome.error)
     return outcome
@@ -576,7 +605,7 @@ def _store_attachment(conn, client, store, message_id, graph_id, meta, now):
     data = client.get_attachment(graph_id, meta["id"])
     name = str(meta.get("name") or "attachment")
     suffix = Path(name).suffix.lower()[:16]
-    sha, path = store.put(data, suffix=suffix)
+    sha, key = store.put(data, suffix=suffix)
 
     known = conn.execute(
         attachments.select().with_only_columns(attachments.c.content_sha256)
@@ -590,7 +619,9 @@ def _store_attachment(conn, client, store, message_id, graph_id, meta, now):
             # The poller classifies NOTHING. See migration 0005.
             "doc_type": UNCLASSIFIED,
             "banned_as_data_source": False,
-            "stored_uri": str(path),
+            # The store KEY, not a local path: the same row then reads back from a
+            # folder or an Azure container (attachment_store).
+            "stored_uri": key,
             "first_seen_at": now,
         })
 
@@ -761,7 +792,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--db", default="sqlite:///po_agent.db")
-    ap.add_argument("--store", default=None, help="attachment store root")
+    ap.add_argument("--store", default=None,
+                    help="attachment store: a folder, or an https container URL with a "
+                         "SAS (default: PO_AGENT_ATTACHMENT_STORE, else the local folder)")
     ap.add_argument("--overlap-minutes", type=int,
                     default=int(POLL_OVERLAP.total_seconds() // 60))
     ap.add_argument("--since", type=parse_since, default=None,
@@ -835,22 +868,30 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.from_beginning and args.since is None:
         args.since = EPOCH
 
-    if (read_watermark(engine, mailbox) is None
-            and args.since is None and not args.from_beginning):
-        print("No watermark for this mailbox: this would be a COLD START and would "
-              "read the entire mailbox history.")
-        print("Choose one, deliberately:")
-        print("  --since 2026-09-01     start from a date you pick")
-        print("  --from-beginning       read everything")
-        print("  --dry-run              see what is there first, storing nothing")
-        print("\nAdd --max-messages N to cap the first run whichever you choose.")
-        return 2
-
-    report = poll_once(
-        engine, client, mailbox, BlobStore(args.store),
-        overlap=dt.timedelta(minutes=args.overlap_minutes),
-        since=args.since, max_messages=args.max_messages, dry_run=args.dry_run,
-    )
+    store = store_from_setting(args.store, default_root=DEFAULT_STORE)
+    common = dict(overlap=dt.timedelta(minutes=args.overlap_minutes),
+                  max_messages=args.max_messages, dry_run=args.dry_run)
+    if args.since is not None:
+        # An explicit window -- `--since`, or `--from-beginning` -- is the operator's
+        # deliberate choice, and wins over the watermark.
+        report = poll_once(engine, client, mailbox, store, since=args.since, **common)
+    else:
+        # No explicit window: the ONE rule for the cold start, shared with the timer
+        # (code review, 2026-12-07: two copies of "a watermark wins" could drift).
+        # `PO_AGENT_POLL_SINCE` is honoured only with no watermark.
+        report = scheduled_poll(engine, client, mailbox, store,
+                                poll_since=config_module.poll_since_setting(), **common)
+        if report is None:
+            print("No watermark for this mailbox: this would be a COLD START and would "
+                  "read the entire mailbox history.")
+            print("Choose one, deliberately:")
+            print("  --since 2026-09-01     start from a date you pick")
+            print("  --from-beginning       read everything")
+            print("  --dry-run              see what is there first, storing nothing")
+            print(f"  {POLL_SINCE_ENV}=<ISO time>  in the environment, for a first "
+                  "run nobody watches")
+            print("\nAdd --max-messages N to cap the first run whichever you choose.")
+            return 2
 
     if args.dry_run:
         _print_preview(report)

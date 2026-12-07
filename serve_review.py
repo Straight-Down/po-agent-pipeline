@@ -31,7 +31,9 @@ from pathlib import Path
 
 def main(argv=None) -> int:
     from config import unrecorded_writes_path
-    from review_app.settings import Settings, SettingsError, reviewer_from_env
+    from review_app.settings import (Settings, SettingsError,
+                                     attachment_store_from_env, csrf_key_from_env,
+                                     reviewer_from_env)
 
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -47,7 +49,9 @@ def main(argv=None) -> int:
             raise SettingsError("no database: pass --db or set PO_AGENT_DB_URL")
         settings = Settings(db_url=args.db, blob_root=Path(args.blob_root),
                             reviewer=reviewer_from_env(),
-                            unrecorded_writes=unrecorded_writes_path())
+                            unrecorded_writes=unrecorded_writes_path(),
+                            attachment_store=attachment_store_from_env(),
+                            csrf_key=csrf_key_from_env())
     except SettingsError as exc:
         print(f"REFUSED TO START: {exc}", file=sys.stderr)
         return 2
@@ -61,8 +65,12 @@ def main(argv=None) -> int:
     from review_app.app import create_app
 
     engine = sc.connect(settings.db_url)
-    app = create_app(settings, engine=engine,
-                     dispatch=lambda request: write_worker.dispatch(engine, request.id))
+    try:
+        app = create_app(settings, engine=engine,
+                         dispatch=lambda request: write_worker.dispatch(engine, request.id))
+    except SettingsError as exc:
+        print(f"REFUSED TO START: {exc}", file=sys.stderr)
+        return 2
     stop = write_worker.start_sweeper(
         engine, send=lambda request_id: write_worker.dispatch(engine, request_id))
     print(f"Reviewing as {settings.reviewer} -- http://127.0.0.1:{args.port}/ "

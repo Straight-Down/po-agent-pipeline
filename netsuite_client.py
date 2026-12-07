@@ -277,10 +277,35 @@ class NetSuiteConfig:
     account_id: str  # e.g. "1321665-sb2"
     client_id: str  # Integration record's Consumer Key / Client ID
     certificate_id: str  # from the OAuth 2.0 Client Credentials (M2M) Setup page -> JWT `kid`
-    private_key_path: Path  # the key generate_m2m_keypair.py made (NOT the certificate)
+    #: The key generate_m2m_keypair.py made (NOT the certificate), as a FILE --
+    #: locally. Exactly one of this and `private_key_pem`.
+    private_key_path: Optional[Path] = None
     algorithm: str = "PS256"  # NetSuite accepts PS256/RS256 for RSA
-    private_key_passphrase: Optional[str] = None
+    #: Never in a repr: it is a secret.
+    private_key_passphrase: Optional[str] = field(default=None, repr=False)
     timeout: int = 60
+    #: The same key as PEM TEXT -- in hosting, from a Key Vault reference
+    #: (`NS_PRIVATE_KEY_PEM`; Deployment Plan section 2.3). Never in a repr.
+    private_key_pem: Optional[str] = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        if (self.private_key_path is None) == (self.private_key_pem is None):
+            raise NetSuiteConfigError(
+                "Give the NetSuite private key exactly ONE way: a file "
+                "(NS_PRIVATE_KEY_PATH) or its PEM text (NS_PRIVATE_KEY_PEM), not "
+                f"{'both' if self.private_key_pem is not None else 'neither'}.")
+
+    def private_key_bytes(self) -> bytes:
+        """The key, from whichever source was configured."""
+        if self.private_key_pem is not None:
+            return self.private_key_pem.encode("utf-8")
+        return self.private_key_path.read_bytes()
+
+    @property
+    def private_key_source(self) -> str:
+        """Where the key came from, for a message -- never the key."""
+        return (str(self.private_key_path) if self.private_key_path is not None
+                else "NS_PRIVATE_KEY_PEM")
 
     @property
     def is_sandbox(self) -> bool:
@@ -333,13 +358,18 @@ class NetSuiteConfig:
 
         load_env_file(dotenv_path)
 
+        from config import pem_from_setting
+
         required = {
             "NS_ACCOUNT_ID": os.environ.get("NS_ACCOUNT_ID"),
             "NS_CLIENT_ID": os.environ.get("NS_CLIENT_ID"),
             "NS_CERTIFICATE_ID": os.environ.get("NS_CERTIFICATE_ID"),
-            "NS_PRIVATE_KEY_PATH": os.environ.get("NS_PRIVATE_KEY_PATH"),
         }
+        raw_path = (os.environ.get("NS_PRIVATE_KEY_PATH") or "").strip()
+        pem = pem_from_setting(os.environ.get("NS_PRIVATE_KEY_PEM"))
         missing = [k for k, v in required.items() if not v]
+        if not raw_path and pem is None:
+            missing.append("NS_PRIVATE_KEY_PATH (or NS_PRIVATE_KEY_PEM)")
         if missing:
             raise NetSuiteConfigError(
                 "Missing required configuration: "
@@ -347,19 +377,27 @@ class NetSuiteConfig:
                 + "\n\nCopy .env.example to .env and fill in the values NetSuite gave you "
                 "(see NETSUITE-M2M-SETUP.md)."
             )
-
-        key_path = Path(os.path.expandvars(os.path.expanduser(required["NS_PRIVATE_KEY_PATH"])))
-        if not key_path.exists():
+        if raw_path and pem is not None:
             raise NetSuiteConfigError(
-                f"Private key not found at {key_path}.\n"
-                "Run generate_m2m_keypair.py, or point NS_PRIVATE_KEY_PATH at the existing key."
-            )
+                "Both NS_PRIVATE_KEY_PATH and NS_PRIVATE_KEY_PEM are set. Set exactly one: "
+                "the file locally, the PEM text (from Key Vault) in hosting. Two sources "
+                "for one key means nobody can say which one signs.")
+
+        key_path = None
+        if raw_path:
+            key_path = Path(os.path.expandvars(os.path.expanduser(raw_path)))
+            if not key_path.exists():
+                raise NetSuiteConfigError(
+                    f"Private key not found at {key_path}.\n"
+                    "Run generate_m2m_keypair.py, or point NS_PRIVATE_KEY_PATH at the existing key."
+                )
 
         return cls(
             account_id=required["NS_ACCOUNT_ID"],
             client_id=required["NS_CLIENT_ID"],
             certificate_id=required["NS_CERTIFICATE_ID"],
             private_key_path=key_path,
+            private_key_pem=pem,
             algorithm=os.environ.get("NS_JWT_ALGORITHM", "PS256"),
             private_key_passphrase=os.environ.get("NS_PRIVATE_KEY_PASSPHRASE") or None,
             timeout=int(os.environ.get("NS_HTTP_TIMEOUT", "60")),
@@ -695,7 +733,7 @@ class NetSuiteClient:
         import jwt
         from cryptography.hazmat.primitives import serialization
 
-        key_bytes = config.private_key_path.read_bytes()
+        key_bytes = config.private_key_bytes()
         password = config.private_key_passphrase.encode() if config.private_key_passphrase else None
         try:
             private_key = serialization.load_pem_private_key(key_bytes, password=password)
@@ -705,7 +743,8 @@ class NetSuiteClient:
                 if password is None
                 else " Check NS_PRIVATE_KEY_PASSPHRASE."
             )
-            raise NetSuiteConfigError(f"Could not load private key {config.private_key_path}: {exc}.{hint}") from exc
+            raise NetSuiteConfigError(
+                f"Could not load private key {config.private_key_source}: {exc}.{hint}") from exc
 
         now = int(time.time())
         payload = {

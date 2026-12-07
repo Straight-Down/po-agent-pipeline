@@ -1031,14 +1031,18 @@ def _surface_unrecorded(attempt, outcome, previous, sent, http_status, error_kin
             row.id, attempt.po, row.ns_line_id, outcome, entry["error"], exc_info=exc)
         unrecorded_failures.append(UnrecordedFailure(
             unrecorded_seq() + 1, row.id, attempt.po, row.ns_line_id, outcome, exc))
-        path = config.unrecorded_writes_path()
+        # A local file, or in hosting an Azure append blob (Deployment Plan section 5):
+        # it must survive exactly the database failure it records.
+        target = config.unrecorded_writes_path()
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(entry, default=str) + "\n")
-        except Exception:  # noqa: BLE001 -- the log line above is then the only record
-            logger.critical("and the unrecorded write could not be appended to %s either: %s",
-                            path, json.dumps(entry, default=str), exc_info=True)
+            config.append_unrecorded_write(target, json.dumps(entry, default=str))
+        except Exception as append_exc:  # noqa: BLE001 -- the log line is then the only record
+            # The target is named without its SAS; an exception quoting the URL is
+            # masked by the signature's shape (CLAUDE.md: redact structurally).
+            logger.critical("and the unrecorded write could not be appended to %s either "
+                            "(%s): %s", config.describe_unrecorded_target(target),
+                            config.redact_sas(f"{type(append_exc).__name__}: {append_exc}"),
+                            json.dumps(entry, default=str))
     except Exception:  # noqa: BLE001 -- the last resort: one line, whatever failed above
         logging.getLogger("write_path").critical(
             "write_attempts NOT recorded for change %s (outcome %s), and surfacing it failed "

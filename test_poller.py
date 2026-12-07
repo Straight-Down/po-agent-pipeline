@@ -128,14 +128,18 @@ def test_mock_envelopes(tmp: Path) -> None:
 def test_blob_store_is_content_addressed(tmp: Path) -> None:
     section("the blob store: filename IS the content hash")
     store = poller.BlobStore(tmp / "blobs")
-    sha_a, path_a = store.put(b"vendor bytes", suffix=".xlsx")
-    sha_b, path_b = store.put(b"vendor bytes", suffix=".xlsx")
-    check(sha_a == sha_b and path_a == path_b, "identical bytes -> identical path")
+    sha_a, key_a = store.put(b"vendor bytes", suffix=".xlsx")
+    sha_b, key_b = store.put(b"vendor bytes", suffix=".xlsx")
+    path_a = store.local_path(key_a)
+    check(sha_a == sha_b and key_a == key_b, "identical bytes -> identical key")
+    check(key_a == f"{sha_a[:2]}/{sha_a}.xlsx" and not Path(key_a).is_absolute(),
+          "the key is store-relative -- `<sha[:2]>/<sha><suffix>`, never a local path "
+          "(2026-12-07: the same row reads from a folder or an Azure container)", key_a)
     check(path_a.name.startswith(sha_a), "the name carries the hash", path_a.name[:24])
     check(path_a.parent.name == sha_a[:2], "sharded one level to keep directories small")
 
-    sha_c, path_c = store.put(b"different bytes", suffix=".pdf")
-    check(sha_c != sha_a and path_c != path_a, "different bytes -> different path")
+    sha_c, key_c = store.put(b"different bytes", suffix=".pdf")
+    check(sha_c != sha_a and key_c != key_a, "different bytes -> different key")
     check(len(list((tmp / "blobs").rglob("*.xlsx"))) == 1,
           "storing the same content twice leaves ONE file")
     check(not list((tmp / "blobs").rglob("*.part")),
@@ -222,7 +226,7 @@ def test_message_with_no_attachments(tmp: Path) -> None:
     check(row.attachment_count == 0 and links == 0, "with zero declared and zero joined")
     check(row.poll_error is None, "and it is not treated as a failure")
 
-    report = ep.extract_pending(engine, extractor=_never_called)
+    report = ep.extract_pending(engine, extractor=_never_called, store=store)
     check(report.skipped_no_attachments == 1,
           "the driver counts it as having nothing to parse",
           str(report.skipped_no_attachments))
@@ -378,7 +382,7 @@ def test_an_unfetchable_attachment_is_recorded_not_retried(tmp: Path) -> None:
 
     # Extraction never sees it. Without the filter it would have no paths and be
     # retired as "a message with no attachments": a silent skip of a shipment.
-    pending = ep.pending_messages(engine)
+    pending = ep.pending_messages(engine, store=store)
     check("msg-inprotex-001" not in {p["graph_message_id"] for p in pending},
           "it is not pending extraction")
     calls: list = []
@@ -386,7 +390,7 @@ def test_an_unfetchable_attachment_is_recorded_not_retried(tmp: Path) -> None:
     try:
         ep.ingest_module.ingest_shipment = lambda engine_, paths, **kw: (
             calls.append(kw["message"].graph_message_id) or ingest_result())
-        extracted = ep.extract_pending(engine)
+        extracted = ep.extract_pending(engine, store=store)
     finally:
         ep.ingest_module.ingest_shipment = original
     check("msg-inprotex-001" not in calls and extracted.skipped_no_attachments == 1,
@@ -440,7 +444,7 @@ def test_an_unfetchable_attachment_is_recorded_not_retried(tmp: Path) -> None:
     check(not poller.unprocessable_messages(engine)
           and len(poller.unprocessable_messages(engine, include_resolved=True)) == 1,
           "it leaves the unresolved list, and stays on the full one")
-    check("msg-inprotex-001" not in {p["graph_message_id"] for p in ep.pending_messages(engine)},
+    check("msg-inprotex-001" not in {p["graph_message_id"] for p in ep.pending_messages(engine, store=store)},
           "clearing does not make it extractable: there is nothing of it to extract")
 
 
@@ -557,7 +561,7 @@ def test_extraction_seam(tmp: Path) -> None:
     engine, store = fresh_db(), poller.BlobStore(tmp / "blobs")
     poller.poll_once(engine, gc.MockGraphClient(), MAILBOX, store, now=NOW)
 
-    pending = ep.pending_messages(engine)
+    pending = ep.pending_messages(engine, store=store)
     check(len(pending) == 7, "everything polled is pending extraction", str(len(pending)))
     check(all(p["paths"] or p["attachment_count"] == 0 for p in pending),
           "each carries the STORED paths of its attachments")
@@ -579,7 +583,7 @@ def test_extraction_seam(tmp: Path) -> None:
     original = ep.ingest_module.ingest_shipment
     try:
         ep.ingest_module.ingest_shipment = fake_ingest
-        report = ep.extract_pending(engine)
+        report = ep.extract_pending(engine, store=store)
     finally:
         ep.ingest_module.ingest_shipment = original
 
@@ -588,12 +592,12 @@ def test_extraction_seam(tmp: Path) -> None:
           report.summary())
     check(len(calls) == 6, "ingest_shipment called once per message, not per attachment",
           str(len(calls)))
-    check(not ep.pending_messages(engine), "nothing is left pending afterwards")
+    check(not ep.pending_messages(engine, store=store), "nothing is left pending afterwards")
 
-    again = ep.extract_pending(engine)
+    again = ep.extract_pending(engine, store=store)
     check(again.attempted == 0, "re-running extracts nothing -- extracted_at is the queue")
 
-    rerun = ep.extract_pending(engine, include_extracted=True, limit=0)
+    rerun = ep.extract_pending(engine, include_extracted=True, limit=0, store=store)
     check(rerun.attempted == 0 and ep.pending_messages(engine, include_extracted=True),
           "--all re-opens the whole set, which is how a parser change is re-run")
 
@@ -1024,7 +1028,8 @@ def test_classifier_sees_vendor_filenames_not_hashes(tmp: Path) -> None:
     if not src.exists():
         check(False, "inspection-report fixture present", src.name)
         return
-    sha, path = store.put(src.read_bytes(), suffix=".pdf")
+    sha, key = store.put(src.read_bytes(), suffix=".pdf")
+    path = store.local_path(key)
     check(path.stem == sha, "the stored path IS a hash", path.name[:22])
 
     # WITHOUT the name: the filename layer has nothing to work with.
@@ -1068,7 +1073,7 @@ def test_classifier_sees_vendor_filenames_not_hashes(tmp: Path) -> None:
     # The end-to-end shape: what extract_pending hands over.
     engine = fresh_db()
     poller.poll_once(engine, gc.MockGraphClient(), MAILBOX, store, now=NOW)
-    pending = ep.pending_messages(engine)
+    pending = ep.pending_messages(engine, store=store)
     every = {n for row in pending for n in row.get("display_names", {}).values()}
     check(every and not any(_looks_like_sha(Path(n).stem) for n in every),
           "extract_pending passes real vendor filenames for every attachment",
@@ -1117,7 +1122,7 @@ def test_doc_type_is_written_where_it_is_decided(tmp: Path) -> None:
             self.unreadable_reason = None
 
     with engine.begin() as conn:
-        again = ing._upsert_attachment(conn, Path(path), _Verdict(), NOW)
+        again = ing._upsert_attachment(conn, store.local_path(path), _Verdict(), NOW)
     check(again == sha, "the same content still resolves to the same row")
     with engine.connect() as conn:
         row = conn.execute(attachments.select()
@@ -1129,7 +1134,7 @@ def test_doc_type_is_written_where_it_is_decided(tmp: Path) -> None:
 
     # And a later no-verdict pass must not erase it.
     with engine.begin() as conn:
-        ing._upsert_attachment(conn, Path(path), None, NOW)
+        ing._upsert_attachment(conn, store.local_path(path), None, NOW)
     with engine.connect() as conn:
         row = conn.execute(attachments.select()
                            .where(attachments.c.content_sha256 == sha)).one()
@@ -1200,7 +1205,7 @@ def test_dropped_documents_are_rows_not_prose(tmp: Path) -> None:
     import ingest as ing
     from netsuite_client import NetSuiteClient
 
-    row = next(r for r in ep.pending_messages(engine)
+    row = next(r for r in ep.pending_messages(engine, store=store)
                if r["graph_message_id"] == "msg-symmetry-003")
     calls = []
 
@@ -1374,7 +1379,7 @@ def test_reforward_does_not_create_a_second_shipment(tmp: Path) -> None:
 
     # The mock's re-forward: msg-legendz-006 carries the SAME bytes as
     # msg-legendz-002 under a different filename, which is how Paula forwards.
-    rows = {r["graph_message_id"]: r for r in ep.pending_messages(engine)}
+    rows = {r["graph_message_id"]: r for r in ep.pending_messages(engine, store=store)}
     first, forward = rows["msg-legendz-002"], rows["msg-legendz-006"]
     check(len(first["paths"]) == 1 and len(forward["paths"]) == 1,
           "both messages carry one attachment")
@@ -1493,7 +1498,7 @@ def test_usage_round_trips(tmp: Path) -> None:
     # --- and the round trip through the database ----------------------------
     engine, store = fresh_db(), poller.BlobStore(tmp / "blobs")
     poller.poll_once(engine, gc.MockGraphClient(), MAILBOX, store, now=NOW)
-    row = next(r for r in ep.pending_messages(engine)
+    row = next(r for r in ep.pending_messages(engine, store=store)
                if r["graph_message_id"] == "msg-symmetry-003")
 
     primary = ac.AttachmentClassification(
@@ -1555,7 +1560,7 @@ def test_usage_round_trips(tmp: Path) -> None:
     # a full extraction, proposing its lines is nearly free.
     engine2 = fresh_db()
     poller.poll_once(engine2, gc.MockGraphClient(), MAILBOX, store, now=NOW)
-    row2 = next(r for r in ep.pending_messages(engine2)
+    row2 = next(r for r in ep.pending_messages(engine2, store=store)
                 if r["graph_message_id"] == "msg-symmetry-003")
     measured = ParseResult(
         lines=parsed.lines, parser="claude-assisted",
@@ -1733,6 +1738,153 @@ def test_no_packing_sheet_records_what_it_spent(tmp: Path) -> None:
     check(spend["input_tokens"] != 0,
           "NOT zero -- an empty source_usage made ingest write (0,0), so a real "
           "cost read as 'genuinely free'")
+
+
+class _ListingRecorder(gc.MockGraphClient):
+    """The mock, remembering the window each listing asked for."""
+
+    def __init__(self):
+        super().__init__()
+        self.windows: list = []
+
+    def list_messages(self, since):
+        self.windows.append(since)
+        return super().list_messages(since)
+
+
+def test_scheduled_poll_decides_the_cold_start_from_the_setting(tmp: Path) -> None:
+    """
+    `PO_AGENT_POLL_SINCE` (Deployment Plan sections 2.4 and 3.2), tested by its
+    EFFECT, not its acceptance (CLAUDE.md, the `--from-beginning` gotcha): the window
+    each poll actually asked Graph for.
+    """
+    section("scheduled_poll: no watermark + no setting reads NOTHING; a watermark wins")
+    import logging
+
+    errors: list = []
+
+    class _Errors(logging.Handler):
+        def emit(self, record):
+            if record.levelno >= logging.ERROR:
+                errors.append(record.getMessage())
+
+    log = logging.getLogger("poller")
+    handler, was_disabled = _Errors(), log.disabled
+    log.disabled = False  # Alembic's fileConfig disables existing loggers (CLAUDE.md)
+    log.addHandler(handler)
+    try:
+        engine, store = fresh_db(), poller.BlobStore(tmp / "blobs")
+        client = _ListingRecorder()
+        report = poller.scheduled_poll(engine, client, MAILBOX, store, poll_since=None,
+                                       now=NOW)
+        check(report is None and client.windows == [] and counts(engine)["messages"] == 0,
+              "no watermark and no setting: nothing is listed, nothing stored -- fail-closed, "
+              "never the whole mailbox")
+        check(any("no watermark" in e and "PO_AGENT_POLL_SINCE" in e for e in errors),
+              "and it is logged at ERROR, naming the setting", str(errors)[:90])
+
+        boundary = "2026-09-14T20:00:00Z"
+        report = poller.scheduled_poll(engine, client, MAILBOX, store, poll_since=boundary,
+                                       now=NOW)
+        check(client.windows == [poller.parse_since(boundary)] and report is not None
+              and report.window_from == poller.parse_since(boundary),
+              "no watermark, the setting given: the first run lists from the setting",
+              str(client.windows[-1:]))
+        watermark = poller.read_watermark(engine, MAILBOX)
+        check(watermark is not None, "and that run leaves a watermark")
+
+        report = poller.scheduled_poll(engine, client, MAILBOX, store,
+                                       poll_since="2026-01-01T00:00:00Z", now=NOW)
+        expected = poller._aware(watermark) - poller.POLL_OVERLAP
+        check(client.windows[-1] == expected and report.window_from == expected,
+              "with a watermark, the setting is IGNORED: the window is the watermark less the "
+              "overlap, not the setting's date (passing it on every run would re-read from "
+              "the cutover every hour, silently)", f"{client.windows[-1]} vs {expected}")
+    finally:
+        log.removeHandler(handler)
+        log.disabled = was_disabled
+
+
+class _MemoryContainer:
+    """An in-memory stand-in for an Azure container, raising the SDK's exceptions."""
+
+    def __init__(self):
+        self.blobs: dict = {}
+
+    def upload_blob(self, name, data, overwrite=False):
+        from azure.core.exceptions import ResourceExistsError
+
+        if name in self.blobs and not overwrite:
+            raise ResourceExistsError("The specified blob already exists.")
+        self.blobs[name] = bytes(data)
+
+    def download_blob(self, name):
+        from azure.core.exceptions import ResourceNotFoundError
+
+        if name not in self.blobs:
+            raise ResourceNotFoundError("The specified blob does not exist.")
+        data = self.blobs[name]
+        return SimpleNamespace(readall=lambda: data)
+
+
+def test_poll_and_extract_through_an_azure_container(tmp: Path) -> None:
+    """Deployment Plan section 2.3, end to end: the poller writes to a container and
+    records KEYS; extraction reads through the store into a temporary folder that is
+    gone when the run ends. No attachment touches a local store."""
+    section("an Azure container: keys recorded, downloads temporary, nothing local")
+    from attachment_store import AzureBlobStore, is_key
+
+    engine, container = fresh_db(), _MemoryContainer()
+    store = AzureBlobStore(container, where="test container")
+    poller.poll_once(engine, gc.MockGraphClient(), MAILBOX, store, now=NOW)
+    with engine.connect() as conn:
+        uris = conn.execute(select(attachments.c.stored_uri)).scalars().all()
+    check(uris and all(is_key(u) for u in uris) and set(uris) <= set(container.blobs),
+          "every stored_uri is a store KEY, and every key is a blob in the container",
+          f"{len(uris)} rows, {len(container.blobs)} blobs")
+
+    seen: list = []
+
+    def fake_ingest(engine_, paths, **kwargs):
+        seen.append({str(p): (p.exists(), p.read_bytes() if p.exists() else None,
+                              kwargs["display_names"].get(str(p))) for p in paths})
+        return ingest_result()
+
+    original = ep.ingest_module.ingest_shipment
+    try:
+        ep.ingest_module.ingest_shipment = fake_ingest
+        report = ep.extract_pending(engine, store=store)
+    finally:
+        ep.ingest_module.ingest_shipment = original
+    files = [(path, info) for call in seen for path, info in call.items()]
+    check(report.extracted == 6 and files and all(ok for _p, (ok, _b, _n) in files),
+          "extraction hands ingest real files, downloaded from the container",
+          report.summary())
+    import re as _re
+
+    hashed = _re.compile(r"^[0-9a-f]{64}(\.[a-z0-9]+)?$")
+    check(all(data in container.blobs.values() for _p, (_ok, data, _n) in files)
+          and all(name and not hashed.match(name) for _p, (_ok, _d, name) in files),
+          "with the bytes the container holds, each under the vendor's NAME, not a hash",
+          # A count, not the names: they include Chinese, and a cp1252 console
+          # printing them under `-s` crashes the test (RUNBOOK section 11, 2026-11-18).
+          f"{len({n for _p, (_o, _d, n) in files})} vendor names")
+    check(not any(Path(p).exists() for p, _info in files),
+          "and the downloads are gone when the run ends: the temporary folder is deleted")
+
+    del container.blobs[uris[0]]
+    with engine.begin() as conn:
+        conn.execute(messages.update().values(extracted_at=None))
+    try:
+        ep.ingest_module.ingest_shipment = lambda *a, **k: ingest_result()
+        again = ep.extract_pending(engine, store=store)
+    finally:
+        ep.ingest_module.ingest_shipment = original
+    check(len(again.failed) >= 1 and all("could not be fetched" in e for _g, e in again.failed)
+          and again.extracted == 6 - len(again.failed),
+          "a blob that has gone fails ITS message only, recorded, and the rest extract",
+          again.summary())
+
 
 def main() -> int:
     print("=" * 78)

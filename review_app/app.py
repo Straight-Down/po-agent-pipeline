@@ -24,17 +24,19 @@ must not be opened.
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
+import hmac
 import logging
 import secrets
 from pathlib import Path
 from typing import Callable, Optional
 
 from fastapi import FastAPI, Form, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 
 from review_app import data, wording
-from review_app.settings import Settings
+from review_app.settings import Settings, SettingsError
 
 logger = logging.getLogger(__name__)
 
@@ -69,23 +71,63 @@ def create_app(settings: Settings, engine=None, now=None,
                dispatch: Optional[Dispatch] = None) -> FastAPI:
     import schema as sc
 
+    import config
+    from attachment_store import LocalStore, store_from_setting
+
     engine = engine or sc.connect(settings.db_url)
     clock = now or (lambda: dt.datetime.now(dt.timezone.utc).replace(tzinfo=None, microsecond=0))
-    csrf = secrets.token_urlsafe(32)
+    # Attachment bytes: the store Settings names, else EXACTLY `blob_root`. Settings is
+    # the only source here -- the entry points read the environment into it. Letting
+    # an unset value fall through to the environment silently overrode `blob_root`
+    # with whatever PO_AGENT_ATTACHMENT_STORE held (found by the tests, 2026-12-07).
+    store = (store_from_setting(settings.attachment_store) if settings.attachment_store
+             else LocalStore(settings.blob_root))
+    # THE CSRF TOKEN IS PER USER, NOT PER PROCESS (Deployment Plan section 2.2). It is
+    # an HMAC of the reviewer's identity under `csrf_key`, so every instance issues
+    # and accepts the same token, a restart invalidates nothing, and one person's
+    # token is not another's. Without a configured key (local runs) a random key per
+    # process: as before, and fine for one process -- never for hosting.
+    hosted = (str(settings.attachment_store or "").lower().startswith("https://")
+              or str(settings.unrecorded_writes or "").lower().startswith("https://"))
+    if hosted and settings.csrf_key is None:
+        # An app wired to Azure storage is a hosted app, on several instances: a
+        # per-process key there gives intermittent "page expired" on every POST that
+        # lands on another instance -- the failure the per-user token exists to end.
+        # Refused at start, not discovered by Paula (code review, 2026-12-07).
+        raise SettingsError(
+            "PO_AGENT_CSRF_KEY is not set, but this app is configured for Azure storage "
+            "(hosting). Set it to 32+ random characters, the same on every instance.")
+    csrf_key = settings.csrf_key or secrets.token_bytes(32)
+    if settings.csrf_key is None:
+        logger.info("no PO_AGENT_CSRF_KEY: using a per-process CSRF key (local only)")
+
+    def identity(request: Optional[Request] = None) -> str:
+        """Who is acting: the ONE source for every attribution -- the CSRF token,
+        `verdict_by`, `started_by`, `finished_by`, the audit actor. Today the
+        configured reviewer, there being no sign-in; from Easy Auth's principal once
+        it lands (Deployment Plan section 4.3). Changing this one function moves the
+        token and the record together, so the two can never name different people."""
+        return settings.reviewer
+
+    def csrf_for(user: str) -> str:
+        return hmac.new(csrf_key, b"po-agent review csrf v1\x00" + user.encode("utf-8"),
+                        hashlib.sha256).hexdigest()
+
     app = FastAPI(title="PO review", docs_url=None, redoc_url=None, openapi_url=None)
     templates = Jinja2Templates(directory=str(TEMPLATES))
     templates.env.filters["qty"] = _qty
     # The fallback sentence for a reason wording.py does not recognise. po.html never
     # states it once for several lines: their raw reasons may differ behind it.
     templates.env.globals["UNRECOGNISED_REASON"] = wording.UNRECOGNISED
-    app.state.csrf = csrf
+    #: The token for the configured reviewer -- what a page shows them, and what
+    #: tests post. `csrf_for` makes any user's.
+    app.state.csrf = csrf_for(identity())
+    app.state.csrf_for = csrf_for
 
     def unrecorded_landed() -> list:
         """Writes that reached -- or may have reached -- NetSuite with no record: the
         worst outcome there is, so EVERY page says so until the file is reconciled.
         An entry that will not parse counts too: it might be one."""
-        import config
-
         return [e for e in config.read_unrecorded_writes(settings.unrecorded_writes)
                 if e.get("reached_netsuite") in (True, "unknown") or "unparsed" in e]
 
@@ -102,9 +144,12 @@ def create_app(settings: Settings, engine=None, now=None,
 
     def page(request: Request, name: str, status: int = 200, **context) -> HTMLResponse:
         unreadable, unreadable_unknown = unreadable_emails()
-        context.update(request=request, reviewer=settings.reviewer, csrf=csrf,
+        context.update(request=request, reviewer=identity(request),
+                       csrf=csrf_for(identity(request)),
                        unrecorded=unrecorded_landed(),
-                       unrecorded_file=settings.unrecorded_writes,
+                       # Without its SAS: in hosting this is a blob URL, a secret.
+                       unrecorded_file=config.describe_unrecorded_target(
+                           settings.unrecorded_writes),
                        unreadable=unreadable, unreadable_unknown=unreadable_unknown)
         return templates.TemplateResponse(request, name, context, status_code=status)
 
@@ -112,11 +157,14 @@ def create_app(settings: Settings, engine=None, now=None,
         return page(request, "message.html", status=exc.status, title=exc.title,
                     message=str(exc), detail=exc.detail)
 
-    def check_csrf(token: Optional[str]) -> None:
-        if not token or not secrets.compare_digest(token, csrf):
+    def check_csrf(token: Optional[str], request: Optional[Request] = None) -> None:
+        # Bytes, not str: compare_digest raises TypeError on a non-ASCII str, which
+        # turned a forged token with an accent in it into a 500 (code review).
+        expected = csrf_for(identity(request)).encode("ascii")
+        if not token or not secrets.compare_digest(token.encode("utf-8"), expected):
             raise data.ReviewRefused(
                 "This page has expired, so nothing was saved. Reload it and try again.", 403,
-                detail="form token missing or not issued by this server process")
+                detail="form token missing, or not this reviewer's under this key")
 
     @app.get("/", response_class=HTMLResponse)
     def queue(request: Request):
@@ -173,7 +221,7 @@ def create_app(settings: Settings, engine=None, now=None,
     def approve(request: Request, shipment_po_id: str, csrf_token: str = Form(""),
                 fingerprint: str = Form("")):
         try:
-            check_csrf(csrf_token)
+            check_csrf(csrf_token, request)
             if dispatch is None:
                 raise NO_DISPATCHER
         except data.ReviewRefused as exc:
@@ -185,7 +233,7 @@ def create_app(settings: Settings, engine=None, now=None,
             if data.open_write_request(conn, shipment_po_id) is not None:
                 return result_page(shipment_po_id)
         try:
-            counts = data.approve(engine, shipment_po_id, reviewer=settings.reviewer,
+            counts = data.approve(engine, shipment_po_id, reviewer=identity(request),
                                   fingerprint=fingerprint, now=clock())
         except data.ReviewRefused as exc:
             with engine.connect() as conn:
@@ -204,10 +252,10 @@ def create_app(settings: Settings, engine=None, now=None,
         re-approval (partial-failure ruling, Paula 2026-09-16). Like Approve, it
         opens a request and does not wait for the write."""
         try:
-            check_csrf(csrf_token)
+            check_csrf(csrf_token, request)
             if dispatch is None:
                 raise NO_DISPATCHER
-            write = data.request_write(engine, shipment_po_id, reviewer=settings.reviewer)
+            write = data.request_write(engine, shipment_po_id, reviewer=identity(request))
         except data.ReviewRefused as exc:
             return refuse(request, exc)
         hand_over(write)
@@ -228,8 +276,8 @@ def create_app(settings: Settings, engine=None, now=None,
     def give_up(request: Request, shipment_po_id: str, csrf_token: str = Form("")):
         """Leave the unwritten lines as they are in NetSuite: the reviewer's decision."""
         try:
-            check_csrf(csrf_token)
-            data.give_up(engine, shipment_po_id, reviewer=settings.reviewer, now=clock())
+            check_csrf(csrf_token, request)
+            data.give_up(engine, shipment_po_id, reviewer=identity(request), now=clock())
         except data.ReviewRefused as exc:
             return refuse(request, exc)
         return RedirectResponse(f"/po/{shipment_po_id}/result", status_code=303)
@@ -263,14 +311,14 @@ def create_app(settings: Settings, engine=None, now=None,
         """Per PO, in two steps (Kiko, 2026-11-09): the first POST records nothing
         and shows what the Reject covers; only `confirmed=yes` goes through."""
         try:
-            check_csrf(csrf_token)
+            check_csrf(csrf_token, request)
             if confirmed != "yes":
                 with engine.connect() as conn:
                     view, sentence, cleaned = data.reject_preview(
                         conn, shipment_po_id, reason=reason, fingerprint=fingerprint)
                 return page(request, "reject_confirm.html", view=view, sentence=sentence,
                             reason=cleaned, fingerprint=fingerprint)
-            data.reject(engine, shipment_po_id, reviewer=settings.reviewer, reason=reason,
+            data.reject(engine, shipment_po_id, reviewer=identity(request), reason=reason,
                         fingerprint=fingerprint, now=clock())
         except data.ReviewRefused as exc:
             return refuse(request, exc)
@@ -280,10 +328,11 @@ def create_app(settings: Settings, engine=None, now=None,
     def source(request: Request, change_id: str):
         try:
             with engine.connect() as conn:
-                path, name = data.resolve_source(conn, change_id, settings.blob_root)
+                content, name = data.resolve_source(conn, change_id, store)
         except data.ReviewRefused as exc:
             return refuse(request, exc)
-        return FileResponse(path, media_type="application/octet-stream", headers={
+        # The bytes just verified against the proposal's SHA-256, never a second read.
+        return Response(content, media_type="application/octet-stream", headers={
             "Content-Disposition": data.content_disposition(name),
             "X-Content-Type-Options": "nosniff",
             "Cache-Control": "no-store",

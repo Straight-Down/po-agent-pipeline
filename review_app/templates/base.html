@@ -177,7 +177,7 @@
   <p class="plain">Don't approve {{ "those POs" if n != 1 else "that PO" }} again until Kiko has checked {{ "them" if n != 1 else "it" }} in NetSuite.</p>
   <details class="more"><summary>Details</summary>
     <ul class="muted">{% for e in unrecorded %}<li>{% if e.unparsed is defined %}unreadable: {{ e.unparsed }}{% else %}{{ e.at }} · change {{ e.change_id }} · sent {{ e.sent }} · {{ e.error }}{% endif %}</li>{% endfor %}</ul>
-    <p class="muted">Listed in {{ unrecorded_file }}. Archive that file once each entry is reconciled.</p>
+    <p class="muted">Listed in {{ unrecorded_file }}. Archive that record (move the file aside, or copy the blob and delete it) once each entry is reconciled.</p>
   </details>
 </div>
 {% endif %}

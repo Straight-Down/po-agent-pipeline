@@ -60,6 +60,14 @@ def _isolate_unrecorded_writes_file() -> None:
     os.environ[UNRECORDED_WRITES_ENV] = str(
         Path(tempfile.mkdtemp(prefix="po-agent-test-")) / "unrecorded-writes.jsonl")
 
+    # The same for the attachment store (attachment_store.STORE_ENV, 2026-12-07): a
+    # test that forgets to pass its store falls back to this empty temp folder --
+    # never to the real attachments beside the keys, and never to a container URL
+    # a developer's shell happened to have set.
+    from attachment_store import STORE_ENV
+
+    os.environ[STORE_ENV] = tempfile.mkdtemp(prefix="po-agent-test-store-")
+
 
 def _no_live_netsuite() -> None:
     """

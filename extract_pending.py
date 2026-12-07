@@ -36,6 +36,8 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import shutil
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, Sequence
@@ -43,6 +45,7 @@ from typing import Optional, Sequence
 from sqlalchemy import select
 
 import ingest as ingest_module
+from attachment_store import LOCAL_DEFAULT_ROOT, redact_text, store_from_setting
 from schema import attachments, message_attachments, messages
 
 logger = logging.getLogger(__name__)
@@ -64,9 +67,13 @@ class ExtractionReport:
                 f"{len(self.failed)} failed")
 
 
-def pending_messages(engine, *, include_extracted: bool = False) -> list[dict]:
+def pending_messages(engine, *, include_extracted: bool = False, store=None,
+                     workdir: Optional[Path] = None) -> list[dict]:
     """
-    Messages awaiting extraction, oldest first, with their stored paths.
+    Messages awaiting extraction, oldest first, each with `sources` -- (stored_uri,
+    the vendor's filename) per attachment -- and, given a `store`, `paths` and
+    `display_names` too: local files holding the bytes (a folder store's own files;
+    a remote store's downloads into `workdir`), and each file's vendor name.
 
     Ordered by `received_at` so a backlog is worked in the order it arrived --
     which matters for a PO receiving two shipments, where the later slip should
@@ -97,8 +104,8 @@ def pending_messages(engine, *, include_extracted: bool = False) -> list[dict]:
             # The stored path is a SHA-256; the vendor's filename is the other
             # half and travels beside it. Passing only the path silently disabled
             # every filename rule in `attachment_classifier`.
-            pairs = [
-                (Path(uri), name) for (uri, name) in conn.execute(
+            row["sources"] = [
+                (uri, name) for (uri, name) in conn.execute(
                     select(attachments.c.stored_uri, message_attachments.c.filename)
                     .select_from(
                         message_attachments.join(
@@ -111,9 +118,19 @@ def pending_messages(engine, *, include_extracted: bool = False) -> list[dict]:
                     .order_by(message_attachments.c.filename)
                 ) if uri
             ]
-            row["paths"] = [path for path, _ in pairs]
-            row["display_names"] = {str(path): name for path, name in pairs}
+    if store is not None:
+        for row in rows:
+            _materialize(row, store, workdir)
     return rows
+
+
+def _materialize(row: dict, store, workdir: Optional[Path]) -> None:
+    """Fill `paths` and `display_names` from `sources`, through the store: the
+    parsers open files. `stored_uri` is a store key (or, on rows from before
+    2026-12-07, a local path), never a path to open as it stands."""
+    pairs = [(store.materialize(uri, workdir), name) for uri, name in row["sources"]]
+    row["paths"] = [path for path, _ in pairs]
+    row["display_names"] = {str(path): name for path, name in pairs}
 
 
 def extract_pending(
@@ -125,6 +142,7 @@ def extract_pending(
     extractor=None,
     now: Optional[dt.datetime] = None,
     allow_no_netsuite: bool = False,
+    store=None,
 ) -> ExtractionReport:
     """
     Run `ingest_shipment` over everything stored and not yet extracted.
@@ -132,53 +150,88 @@ def extract_pending(
     Without a usable NetSuite client `ingest_shipment` refuses rather than
     producing a run in which nothing resolves and everything is
     `NEEDS_ATTENTION`. Pass `allow_no_netsuite=True` to choose that.
+
+    `store` holds the bytes (`attachment_store`): by default the one
+    `PO_AGENT_ATTACHMENT_STORE` names, else the local folder. Attachments are
+    fetched one message at a time, AFTER `limit` is applied, into a temporary
+    folder deleted when the run ends (a folder store lends its own files, so
+    nothing is copied). A file that cannot be fetched fails that message only.
     """
     now = now or dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
     report = ExtractionReport()
+    store = store or store_from_setting(default_root=LOCAL_DEFAULT_ROOT)
     rows = pending_messages(engine, include_extracted=include_extracted)
     if limit is not None:
         rows = rows[:limit]
-
-    for row in rows:
-        report.attempted += 1
-        if not row["paths"]:
-            # Nothing to parse. Marked extracted so it leaves the queue -- a
-            # message with no attachments is COMPLETE, not pending, and leaving
-            # it NULL would make the backlog grow by one every poll forever.
-            _mark(engine, row["id"], extracted_at=now, error=None)
-            report.skipped_no_attachments += 1
-            continue
-
-        source = ingest_module.SourceMessage(
-            graph_message_id=row["graph_message_id"],
-            mailbox=row["mailbox"],
-            received_at=row["received_at"],
-            subject=row["subject"] or "",
-            from_address=row["from_address"] or "",
-            internet_message_id=row["internet_message_id"],
-            sent_at=row["sent_at"],
-        )
-        try:
-            result = ingest_module.ingest_shipment(
-                engine, row["paths"], message=source, client=client,
-                extractor=extractor, now=now,
-                display_names=row.get("display_names"),
-                allow_no_netsuite=allow_no_netsuite,
-            )
-        except Exception as exc:  # noqa: BLE001 -- one bad document, not a stopped run
-            error = f"{type(exc).__name__}: {exc}"[:1000]
-            logger.warning("extract: message %s failed: %s", row["graph_message_id"], error)
-            _mark(engine, row["id"], extracted_at=None, error=error)
-            report.failed.append((row["graph_message_id"], error))
-            continue
-
-        _mark(engine, row["id"], extracted_at=now, error=None)
-        report.extracted += 1
-        if result.shipment_id:
-            report.shipment_ids.append(result.shipment_id)
-
+    with tempfile.TemporaryDirectory(prefix="po-agent-extract-",
+                                     ignore_cleanup_errors=True) as workdir:
+        for row in rows:
+            message_dir = Path(workdir) / row["id"]
+            try:
+                _extract_one(engine, row, store, message_dir, report, client=client,
+                             extractor=extractor, now=now,
+                             allow_no_netsuite=allow_no_netsuite)
+            finally:
+                # One message's downloads at a time: a backlog never fills a small
+                # Function scratch disk (code review, 2026-12-07).
+                shutil.rmtree(message_dir, ignore_errors=True)
     logger.info("extract: %s", report.summary())
     return report
+
+
+def _extract_one(engine, row, store, message_dir: Path, report: ExtractionReport, *,
+                 client, extractor, now, allow_no_netsuite) -> None:
+    """One message: fetch its files into `message_dir`, ingest them, mark it. A
+    failure is recorded on the message and in the report, never raised -- one bad
+    email, not a stopped run."""
+    report.attempted += 1
+    try:
+        message_dir.mkdir(parents=True, exist_ok=True)
+        _materialize(row, store, message_dir)
+    except Exception as exc:  # noqa: BLE001 -- a missing blob fails this message only
+        _fail(engine, row, report, f"attachment could not be fetched: "
+                                   f"{type(exc).__name__}: {exc}")
+        return
+    if not row["paths"]:
+        # Nothing to parse. Marked extracted so it leaves the queue -- a message
+        # with no attachments is COMPLETE, not pending, and leaving it NULL would
+        # make the backlog grow by one every poll forever.
+        _mark(engine, row["id"], extracted_at=now, error=None)
+        report.skipped_no_attachments += 1
+        return
+
+    source = ingest_module.SourceMessage(
+        graph_message_id=row["graph_message_id"],
+        mailbox=row["mailbox"],
+        received_at=row["received_at"],
+        subject=row["subject"] or "",
+        from_address=row["from_address"] or "",
+        internet_message_id=row["internet_message_id"],
+        sent_at=row["sent_at"],
+    )
+    try:
+        result = ingest_module.ingest_shipment(
+            engine, row["paths"], message=source, client=client,
+            extractor=extractor, now=now,
+            display_names=row.get("display_names"),
+            allow_no_netsuite=allow_no_netsuite,
+        )
+    except Exception as exc:  # noqa: BLE001 -- one bad document, not a stopped run
+        _fail(engine, row, report, f"{type(exc).__name__}: {exc}")
+        return
+
+    _mark(engine, row["id"], extracted_at=now, error=None)
+    report.extracted += 1
+    if result.shipment_id:
+        report.shipment_ids.append(result.shipment_id)
+
+
+def _fail(engine, row, report: ExtractionReport, error: str) -> None:
+    # Persisted and logged, so any URL in it loses its SAS first (attachment_store).
+    error = redact_text(error)[:1000]
+    logger.warning("extract: message %s failed: %s", row["graph_message_id"], error)
+    _mark(engine, row["id"], extracted_at=None, error=error)
+    report.failed.append((row["graph_message_id"], error))
 
 
 def _mark(engine, message_id: str, *, extracted_at, error) -> None:
@@ -200,6 +253,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--all", action="store_true",
                     help="re-extract messages already extracted (after a parser change)")
     ap.add_argument("--limit", type=int, default=None)
+    ap.add_argument("--store", default=None,
+                    help="attachment store: a folder, or an https container URL with a "
+                         "SAS (default: PO_AGENT_ATTACHMENT_STORE, else the local folder)")
     ap.add_argument("--no-netsuite", action="store_true",
                     help="run without a NetSuite client. Every PO will be "
                          "UNRESOLVED and every line NEEDS_ATTENTION -- a choice, "
@@ -214,6 +270,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     report = extract_pending(
         create_engine(args.db), include_extracted=args.all, limit=args.limit,
         client=client, allow_no_netsuite=args.no_netsuite,
+        store=store_from_setting(args.store, default_root=LOCAL_DEFAULT_ROOT),
     )
     print(report.summary())
     for graph_id, error in report.failed:

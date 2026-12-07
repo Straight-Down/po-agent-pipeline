@@ -443,9 +443,9 @@ class RealGraphClient(GraphClient):
             client_id=cfg.client_id,
             authority=f"https://login.microsoftonline.com/{cfg.tenant_id}",
             client_credential={
-                "private_key": cfg.cert_path.read_text(encoding="utf-8"),
+                "private_key": cfg.private_key_text(),
                 "thumbprint": cfg.cert_thumbprint,
-                "public_certificate": cfg.cert_public_path.read_text(encoding="utf-8"),
+                "public_certificate": cfg.public_certificate_text(),
             },
         )
         result = app.acquire_token_for_client(scopes=[GRAPH_SCOPE])

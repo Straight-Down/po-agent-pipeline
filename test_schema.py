@@ -544,7 +544,8 @@ def test_0019_downgrade_refuses_an_open_write() -> None:
         engine = sc.connect(url)
         with engine.begin() as conn:
             # PAULA_DIRECTED: a shipment that needs no message or attachment.
-            po = mk_po(conn, mk_shipment(conn, origin="PAULA_DIRECTED"))
+            shipment = mk_shipment(conn, origin="PAULA_DIRECTED")
+            po = mk_po(conn, shipment)
             write_id = sc.new_id()
             conn.execute(po_writes.insert(), {
                 "id": write_id, "shipment_po_id": po, "started_at": NOW,
@@ -565,20 +566,44 @@ def test_0019_downgrade_refuses_an_open_write() -> None:
         with engine.begin() as conn:
             conn.execute(po_writes.update().where(po_writes.c.id == write_id).values(
                 finished_at=NOW, finish_reason="COMPLETED"))
+            # An attempt LINKED to the finished request: the foreign key the
+            # downgrade has to drop before the column, and both before the table.
+            attempt_id = sc.new_id()
+            conn.execute(write_attempts.insert(), {
+                "id": attempt_id, "change_id": mk_change(conn, shipment, po),
+                "scope": "QUANTITY", "attempt_no": 1, "ns_internal_id": "8489541",
+                "ns_line_id": "18", "payload_json": '{"quantity": 9}',
+                "idempotency_key": sc.new_id(), "outcome": "SUCCESS", "http_status": 204,
+                "attempted_at": NOW, "po_write_id": write_id})
         engine.dispose()
 
         command.downgrade(config, "0018")
         engine = sc.connect(url)
         tables = set(inspect(engine).get_table_names())
+        attempt_cols = {c["name"] for c in inspect(engine).get_columns("write_attempts")}
+        with engine.connect() as conn:
+            kept = conn.execute(text("SELECT COUNT(*) FROM write_attempts WHERE id = :i"),
+                                {"i": attempt_id}).scalar()
         engine.dispose()
         check("po_writes" not in tables,
               "with only FINISHED requests, it downgrades and drops the table")
+        check("po_write_id" not in attempt_cols and kept == 1,
+              "the attempt's link to its request goes; the attempt itself stays",
+              f"cols has po_write_id={'po_write_id' in attempt_cols}, kept={kept}")
         command.upgrade(config, "head")
         engine = sc.connect(url)
-        indexes = {i["name"] for i in inspect(engine).get_indexes("po_writes")}
+        indexes = {i["name"]: i for i in inspect(engine).get_indexes("po_writes")}
+        attempt_cols = {c["name"] for c in inspect(engine).get_columns("write_attempts")}
         engine.dispose()
-        check("ux_po_writes_one_open_per_po" in indexes,
-              "and upgrades again, index included", str(sorted(indexes)))
+        check({"ux_po_writes_one_open_per_po", "ix_po_writes_shipment_po_id_started_at"}
+              <= set(indexes) and "po_write_id" in attempt_cols,
+              "and upgrades again, both indexes and the attempt link included",
+              str(sorted(indexes)))
+        history = indexes.get("ix_po_writes_shipment_po_id_started_at") or {}
+        check(history.get("column_names") == ["shipment_po_id", "started_at"]
+              and not history.get("unique"),
+              "the history index is (shipment_po_id, started_at), in that order, and "
+              "NOT unique", f"{history.get('column_names')} unique={history.get('unique')}")
 
 
 def test_po_write_marker_and_expiring_claim() -> None:
@@ -600,16 +625,30 @@ def test_po_write_marker_and_expiring_claim() -> None:
         conn.execute(po_writes.insert(), row)
         return row["id"]
 
+    max_claims = 4  # the first claim plus three takeovers (schema.py comment)
+
     def claim(write_id, token, now):
         with engine.begin() as conn:
             return conn.execute(
                 update(po_writes)
                 .where(po_writes.c.id == write_id,
                        po_writes.c.finished_at.is_(None),
+                       po_writes.c.claim_count < max_claims,
                        or_(po_writes.c.claim_token.is_(None),
                            po_writes.c.claim_expires_at <= now))
                 .values(claim_token=token, claimed_at=now, claim_expires_at=now + ttl,
                         claim_count=po_writes.c.claim_count + 1)
+            ).rowcount
+
+    def fail_at_cap(write_id, now):
+        with engine.begin() as conn:
+            return conn.execute(
+                update(po_writes)
+                .where(po_writes.c.id == write_id,
+                       po_writes.c.finished_at.is_(None),
+                       po_writes.c.claim_count == max_claims,
+                       po_writes.c.claim_expires_at <= now)
+                .values(finished_at=now, finish_reason="FAILED")
             ).rowcount
 
     def row(write_id):
@@ -640,7 +679,7 @@ def test_po_write_marker_and_expiring_claim() -> None:
           "a second OPEN request on the same PO is refused by the one-open-per-PO index",
           (refusal or "no error raised -- the index is not enforced").splitlines()[0][:90])
     with engine.begin() as conn:
-        mk_write(conn, other_po)
+        other_write = mk_write(conn, other_po)
     check(True, "an open request on ANOTHER PO is not affected")
 
     # -- the claim ---------------------------------------------------------------
@@ -662,8 +701,61 @@ def test_po_write_marker_and_expiring_claim() -> None:
     check(claim(write_id, "worker-c", NOW + 3 * ttl) == 0,
           "a FINISHED request can never be claimed again, however old its claim")
     with engine.begin() as conn:
-        mk_write(conn, po)
+        given_up = mk_write(conn, po)
     check(True, "once it is finished, a new request on the same PO may open")
+    with engine.begin() as conn:
+        conn.execute(po_writes.update().where(po_writes.c.id == given_up).values(
+            finished_at=NOW + 4 * ttl, finish_reason="GIVEN_UP",
+            finished_by="Paula <paula@example.test>"))
+    check(row(given_up).finished_by == "Paula <paula@example.test>",
+          "a GIVEN_UP request names the person who gave it up")
+
+    # -- the takeover cap: three takeovers, then FAILED, never a fifth claim --------
+    # The cap is a RULE in the table comment, not a constraint (Kiko, 2026-12-07), so
+    # these checks test the claim and FAILED statements written above -- the shapes
+    # the worker must use -- against the database's CHECKs and index. They are a
+    # spec of those statements: the schema itself would accept a fifth claim.
+    at = NOW
+    for n in range(1, max_claims + 1):
+        check(claim(other_write, f"worker-{n}", at) == 1,
+              f"claim {n} of {max_claims} is taken" + (" (a takeover)" if n > 1 else ""))
+        check(fail_at_cap(other_write, at) == 0,
+              f"while claim {n} is live, the request cannot be failed at the cap")
+        at += ttl
+    check(claim(other_write, "worker-5", at) == 0,
+          "after three takeovers the claim is NOT taken again, though it has expired")
+    check(fail_at_cap(other_write, at) == 1,
+          "instead the request is finished FAILED, fenced on the cap and the expiry")
+    r = row(other_write)
+    check(r.finish_reason == "FAILED" and r.claim_count == max_claims and r.finished_by is None,
+          "FAILED, with the cap's count, and no person named", f"{r.finish_reason}/{r.claim_count}")
+
+    # -- each attempt names its request ------------------------------------------
+    with engine.begin() as conn:
+        change = mk_change(conn, shipment, po)
+
+    def attempt(conn, no, po_write_id):
+        conn.execute(write_attempts.insert(), {
+            "id": sc.new_id(), "change_id": change, "scope": "QUANTITY",
+            "attempt_no": no, "ns_internal_id": "8489541", "ns_line_id": "18",
+            "payload_json": '{"quantity": 9}', "idempotency_key": sc.new_id(),
+            "outcome": "SUCCESS", "http_status": 204, "attempted_at": NOW,
+            "po_write_id": po_write_id})
+
+    with engine.begin() as conn:
+        attempt(conn, 1, write_id)
+        attempt(conn, 2, None)
+    check(True, "an attempt may name its request, or none (attempts made before 0019)")
+    try:
+        with engine.begin() as conn:
+            attempt(conn, 3, sc.new_id())
+        refusal = None
+    except IntegrityError as exc:
+        refusal = str(exc.orig)
+    check(refusal is not None and ("fk_write_attempts_po_write_id" in refusal
+                                   or "FOREIGN KEY constraint failed" in refusal),
+          "an attempt naming a request that does not exist is refused by the foreign key",
+          (refusal or "no error raised -- the foreign key is not enforced").splitlines()[0][:90])
 
     # -- the CHECKs, NULL cases included ----------------------------------------
     # Each case gets its own PO, and must be refused by the NAMED constraint, so a
@@ -687,8 +779,14 @@ def test_po_write_marker_and_expiring_claim() -> None:
     bad("finished with no reason (a bare IN would let NULL through)", finish_ck,
         finished_at=later)
     bad("a reason with no finish time", finish_ck, finish_reason="COMPLETED")
-    bad("a reason outside COMPLETED / GIVEN_UP", finish_ck, finished_at=later,
+    bad("a reason outside COMPLETED / FAILED / GIVEN_UP", finish_ck, finished_at=later,
         finish_reason="DONE")
+    bad("GIVEN_UP naming nobody", finish_ck, finished_at=later, finish_reason="GIVEN_UP")
+    bad("COMPLETED naming a person (a worker's finish names nobody)", finish_ck,
+        finished_at=later, finish_reason="COMPLETED", finished_by="Paula <p@example.test>")
+    bad("FAILED naming a person", finish_ck, finished_at=later, finish_reason="FAILED",
+        finished_by="Paula <p@example.test>")
+    bad("a person named on an OPEN request", finish_ck, finished_by="Paula <p@example.test>")
     bad("a claim token with no times", claim_ck, claim_token="w", claim_count=1)
     bad("a claim count with no claim", claim_ck, claim_count=1)
     bad("a negative claim count", claim_ck, claim_count=-1)

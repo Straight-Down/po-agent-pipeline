@@ -1031,6 +1031,11 @@ write_attempts = Table(
     Column("error_kind", Unicode(24)),
     Column("error_detail", UNBOUNDED_TEXT),
     Column("attempted_at", DateTime, nullable=False),
+    # -- migration 0019: the write request (`po_writes`) this attempt was made
+    # -- under. Lets the result page show ONE request's attempts after a "send
+    # -- again", and ties a takeover's attempts to the request they belong to.
+    # -- NULL on every attempt made before 0019, and on any made outside a request.
+    Column("po_write_id", Unicode(36), ForeignKey("po_writes.id")),
     UniqueConstraint("change_id", "scope", "attempt_no", name="uq_write_attempts_attempt"),
     CheckConstraint("scope IN ('QUANTITY','DATE')", name="scope"),
     CheckConstraint(
@@ -1057,10 +1062,15 @@ write_attempts = Table(
 #: **The claim is the lock.** The invocation that performs the write takes it
 #: with ONE conditional UPDATE -- set `claim_token`, `claimed_at`,
 #: `claim_expires_at` and `claim_count + 1` WHERE `finished_at IS NULL AND
-#: (claim_token IS NULL OR claim_expires_at <= now)` -- and writes only if that
-#: touched one row. A queue redelivery, or a second click, finds the claim held and
-#: stops. The idempotency key cannot do this job: `write_po_batch` mints a fresh
-#: one per PATCH request.
+#: claim_count < 4 AND (claim_token IS NULL OR claim_expires_at <= now)` -- and
+#: writes only if that touched one row. A queue redelivery, or a second click,
+#: finds the claim held and stops. The idempotency key cannot do this job:
+#: `write_po_batch` mints a fresh one per PATCH request. **The FIRST claim may be
+#: taken by whatever opens the request** -- Approve, in the same transaction as the
+#: verdicts and the marker (Kiko, 2026-12-07) -- and handed to the dispatched worker
+#: with its token, so the claim is held from the moment the request exists. If that
+#: dispatch fails, the opener releases the claim (back to `claim_count` 0, fenced on
+#: its token), leaving the never-claimed, re-dispatchable state below.
 #:
 #: **The expiry is what stops a write that died mid-flight deadlocking the PO.** A
 #: worker killed mid-write never releases its claim; once `claim_expires_at` has
@@ -1075,12 +1085,42 @@ write_attempts = Table(
 #:
 #: **Rules for the code that uses this table** (step 2; the schema cannot enforce
 #: them, so they are written here):
-#: - **Finish is fenced by the token:** `... SET finished_at WHERE id = :id AND
-#:   claim_token = :mine`. Otherwise a worker whose claim was taken over could
-#:   stamp COMPLETED on the request its successor is still writing.
-#: - **A person's GIVEN_UP only applies to an unclaimed or expired request.**
+#: - **A worker's finish is fenced by its token:** `... SET finished_at WHERE id =
+#:   :id AND claim_token = :mine`. Otherwise a worker whose claim was taken over
+#:   could stamp COMPLETED on the request its successor is still writing. The two
+#:   finishes that come from NO live owner are fenced on the expiry instead: FAILED
+#:   at the cap, and a person's GIVEN_UP (both below).
+#: - **A person's GIVEN_UP only applies to an unclaimed or expired request,** and
+#:   names that person in `finished_by` (the CHECK requires it, and forbids it on
+#:   a worker's COMPLETED or FAILED, so the column only ever names a person).
 #:   Giving up a request a worker holds would let a new request open while that
 #:   write still runs -- the case this table exists to prevent.
+#: - **A request opened but never claimed is re-dispatchable** (Kiko, 2026-12-07).
+#:   `finished_at IS NULL AND claim_token IS NULL` with `started_at` older than the
+#:   dispatch threshold means the dispatch was lost: the enqueue failed, or the
+#:   invocation died between the commit and the enqueue. The expiry never rescues
+#:   it, because nothing was claimed. Dispatch it AGAIN: do not open a second
+#:   request (the index refuses one) and do not finish it. Re-dispatching is safe,
+#:   because the worker still has to take the claim. The threshold is set with the
+#:   dispatch mechanism (Deployment Plan section 9 step 2), longer than a dispatch
+#:   normally takes to be picked up.
+#: - **Takeovers are capped at three** (Kiko, 2026-12-07): `claim_count` reaches at
+#:   most 4, the first claim plus three takeovers, which is why the claim UPDATE
+#:   above requires `claim_count < 4`. A worker that finds the claim expired at 4
+#:   does not claim. It finishes the request FAILED, fenced on the same conditions
+#:   (`finished_at IS NULL AND claim_count = 4 AND claim_expires_at <= now`), logs
+#:   it at ERROR, and the reviewer is shown it. It is never retried automatically:
+#:   a crash that repeats on every attempt (a poison PO) would otherwise re-read and
+#:   re-write forever. Each line's outcome stays in write_attempts; "send again",
+#:   by a person, opens a new request. **The expiry rule above gates FAILED too:**
+#:   finishing FAILED closes the request, after which a new one may open. If the
+#:   fourth worker is still writing past its expiry, that new request's write runs
+#:   beside it. So the TTL must exceed the longest write here as everywhere.
+#: - **An open request whose claim has expired is dispatched again**, by whatever
+#:   sweeps for lost dispatches, when no redelivery arrives (the worker died and its
+#:   queue message is gone): the next worker takes the claim over, while
+#:   `claim_count < 4`. At 4 the sweeper finishes it FAILED as above. Without this,
+#:   such a request blocks its PO with nothing to move it on but a person's GIVEN_UP.
 #: - **One clock decides expiry.** Workers on different instances compare
 #:   `claim_expires_at` with "now"; take both from the same source (the database
 #:   server's UTC time, or a single documented rule), or clock skew moves expiry.
@@ -1088,7 +1128,9 @@ write_attempts = Table(
 #:   end records each line in write_attempts and sets COMPLETED, even if every line
 #:   failed. COMPLETED means the worker finished, not that the writes succeeded;
 #:   "send again" opens a new request. Only a worker that DIES leaves a claim to
-#:   expire.
+#:   expire. FAILED is the takeover cap above, never a line's failure.
+#: - **Every attempt names its request:** a worker sets `write_attempts.po_write_id`
+#:   on each row it writes under a claim.
 #: - **Renewal**, if used, extends `claim_expires_at` WHERE `claim_token = :mine
 #:   AND finished_at IS NULL`; `claimed_at` and `claim_count` stay as they are.
 #:
@@ -1110,10 +1152,13 @@ po_writes = Table(
     # Claims taken so far; 0 = never claimed. More than 1 means a takeover.
     Column("claim_count", Integer, nullable=False, default=0),
     # COMPLETED: the worker ran to its end -- NOT that the writes succeeded; each
-    # line's outcome is in write_attempts. GIVEN_UP: a person left the unwritten
-    # lines as they are.
+    # line's outcome is in write_attempts. FAILED: the takeover cap was reached
+    # (comment above). GIVEN_UP: a person left the unwritten lines as they are.
     Column("finished_at", DateTime),
     Column("finish_reason", Unicode(16)),
+    # The person who gave up, in the same form and width as `started_by`. Set for
+    # GIVEN_UP only (CHECK below).
+    Column("finished_by", Unicode(320)),
     CheckConstraint(
         "(claim_count = 0 AND claim_token IS NULL AND claimed_at IS NULL "
         "AND claim_expires_at IS NULL) OR "
@@ -1122,9 +1167,10 @@ po_writes = Table(
         name="claim",
     ),
     CheckConstraint(
-        "(finished_at IS NULL AND finish_reason IS NULL) OR "
-        "(finished_at IS NOT NULL AND finish_reason IS NOT NULL "
-        "AND finish_reason IN ('COMPLETED','GIVEN_UP'))",
+        "(finished_at IS NULL AND finish_reason IS NULL AND finished_by IS NULL) OR "
+        "(finished_at IS NOT NULL AND finish_reason IS NOT NULL AND ("
+        "(finish_reason IN ('COMPLETED','FAILED') AND finished_by IS NULL) OR "
+        "(finish_reason = 'GIVEN_UP' AND finished_by IS NOT NULL)))",
         name="finish",
     ),
 )
@@ -1134,6 +1180,10 @@ Index(
     unique=True,
     **_partial("finished_at IS NULL"),
 )
+# A PO's request history, newest last: the result page and "send again" read it,
+# and SQL Server does not index a foreign key by itself.
+Index("ix_po_writes_shipment_po_id_started_at",
+      po_writes.c.shipment_po_id, po_writes.c.started_at)
 
 audit_log = Table(
     "audit_log",

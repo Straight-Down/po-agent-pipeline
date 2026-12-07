@@ -196,8 +196,8 @@ heavily than the code it can read. Known drift, last reviewed 2026-11-18:
   `probe_graph_auth.py`, `read_po_line_states.py`,
   `estimate_pre_existing_receipts.py`), alembic migrations 0001-0019 (0019,
   of 2026-11-30, is head as of 2026-11-30: the `po_writes` table, the Approve
-  rework's write-started marker and expiring per-PO claim, which no code uses
-  yet), and ten test modules. Since Phase 2
+  rework's write-started marker and expiring per-PO claim, with its link from
+  `write_attempts.po_write_id`; no code uses either yet), and ten test modules. Since Phase 2
   closed on 2026-09-14 it also has the mailbox intake:
   `graph_client.py` (a four-method Graph interface with a mock and a real
   client), `poller.py` (the polling job and the content-addressed attachment

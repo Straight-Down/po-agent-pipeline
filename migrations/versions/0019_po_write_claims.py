@@ -18,7 +18,7 @@ and the page polls. That needs things the schema did not have:
 - **a per-PO claim**, so two writes for one PO never run at once (a queue
   redelivery, a second click). It EXPIRES, so a worker that dies mid-write does
   not leave the PO locked for good: once `claim_expires_at` has passed, the next
-  attempt may take the claim over, up to three takeovers (the `schema.py` comment);
+  attempt may take the claim over, up to three claims in all (the `schema.py` comment);
 - **the link from an attempt to its request**, so that after a "send again" the
   result page can show one request's attempts, not every attempt on the PO
   (added 2026-12-07, code review of this migration, before it merged).

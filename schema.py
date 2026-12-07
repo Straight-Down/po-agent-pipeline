@@ -1068,7 +1068,7 @@ write_attempts = Table(
 #: **The claim is the lock.** The invocation that performs the write takes it
 #: with ONE conditional UPDATE -- set `claim_token`, `claimed_at`,
 #: `claim_expires_at` and `claim_count + 1` WHERE `finished_at IS NULL AND
-#: claim_count < 4 AND (claim_token IS NULL OR claim_expires_at <= now)` -- and
+#: claim_count < 3 AND (claim_token IS NULL OR claim_expires_at <= now)` -- and
 #: writes only if that touched one row. A queue redelivery, or a second click,
 #: finds the claim held and stops. The idempotency key cannot do this job:
 #: `write_po_batch` mints a fresh one per PATCH request. **The worker takes the
@@ -1079,12 +1079,14 @@ write_attempts = Table(
 #:
 #: **Expiry is judged by the database's clock** (Kiko, 2026-12-07). Every "now" in
 #: these rules -- in the claim, the takeover, the FAILED and GIVEN_UP fences, and
-#: in computing `claim_expires_at` and `claimed_at` -- is the database server's
-#: own UTC time function, evaluated INSIDE the conditional statement
-#: (`SYSUTCDATETIME()` on SQL Server; SQLite's equivalent in local runs). Never a
-#: timestamp computed in the application and sent along: workers on different
-#: instances cannot be trusted to agree with each other, but they all agree with
-#: the database.
+#: in setting `started_at`, `claimed_at`, `claim_expires_at` and `finished_at` --
+#: is the database server's own UTC time function, evaluated INSIDE the statement
+#: (`SYSUTCDATETIME()` on SQL Server; SQLite's `datetime('now')` in local runs).
+#: Never a timestamp computed in the application and sent along: workers on
+#: different instances cannot be trusted to agree with each other, but they all
+#: agree with the database. `started_at` is on it too, because the re-dispatch
+#: threshold compares `started_at` with the database's "now" (code review,
+#: 2026-12-07).
 #:
 #: **The expiry is what stops a write that died mid-flight deadlocking the PO.** A
 #: worker killed mid-write never releases its claim; once `claim_expires_at` has
@@ -1120,11 +1122,13 @@ write_attempts = Table(
 #:   because the worker still has to take the claim. The threshold is set with the
 #:   dispatch mechanism (Deployment Plan section 9 step 2), longer than a dispatch
 #:   normally takes to be picked up.
-#: - **Takeovers are capped at three** (Kiko, 2026-12-07): `claim_count` reaches at
-#:   most 4, the first claim plus three takeovers, which is why the claim UPDATE
-#:   above requires `claim_count < 4`. A worker that finds the claim expired at 4
+#: - **Three claims in all** (Kiko, 2026-12-07): `claim_count` reaches at most 3,
+#:   the first claim plus two takeovers, which is why the claim UPDATE above
+#:   requires `claim_count < 3`. (Recorded as "three takeovers", four claims,
+#:   earlier the same day, and corrected before merging.) A worker or sweeper
+#:   that finds the claim expired at 3
 #:   does not claim. It finishes the request FAILED, fenced on the same conditions
-#:   (`finished_at IS NULL AND claim_count = 4 AND claim_expires_at <= now`), logs
+#:   (`finished_at IS NULL AND claim_count = 3 AND claim_expires_at <= now`), logs
 #:   it at ERROR, and the reviewer is shown it. It is never retried automatically:
 #:   a crash that repeats on every attempt (a poison PO) would otherwise re-read and
 #:   re-write forever. Each line's outcome stays in write_attempts; "send again",
@@ -1135,7 +1139,7 @@ write_attempts = Table(
 #: - **An open request whose claim has expired is dispatched again**, by whatever
 #:   sweeps for lost dispatches, when no redelivery arrives (the worker died and its
 #:   queue message is gone): the next worker takes the claim over, while
-#:   `claim_count < 4`. At 4 the sweeper finishes it FAILED as above. Without this,
+#:   `claim_count < 3`. At 3 the sweeper finishes it FAILED as above. Without this,
 #:   such a request blocks its PO with nothing to move it on but a person's GIVEN_UP.
 #: - **One clock decides expiry: the database's** (decided 2026-12-07, above).
 #:   Workers on different instances compare `claim_expires_at` with "now"; with

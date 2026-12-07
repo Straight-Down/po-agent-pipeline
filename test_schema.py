@@ -629,7 +629,7 @@ def test_po_write_marker_and_expiring_claim() -> None:
         conn.execute(po_writes.insert(), row)
         return row["id"]
 
-    max_claims = 4  # the first claim plus three takeovers (schema.py comment)
+    max_claims = 3  # three claims in all: the first plus two takeovers (schema.py)
 
     def claim(write_id, token, now):
         with engine.begin() as conn:
@@ -714,11 +714,11 @@ def test_po_write_marker_and_expiring_claim() -> None:
     check(row(given_up).finished_by == "Paula <paula@example.test>",
           "a GIVEN_UP request names the person who gave it up")
 
-    # -- the takeover cap: three takeovers, then FAILED, never a fifth claim --------
+    # -- the cap: three claims in all, then FAILED, never a fourth claim ------------
     # The cap is a RULE in the table comment, not a constraint (Kiko, 2026-12-07), so
     # these checks test the claim and FAILED statements written above -- the shapes
     # the worker must use -- against the database's CHECKs and index. They are a
-    # spec of those statements: the schema itself would accept a fifth claim.
+    # spec of those statements: the schema itself would accept a fourth claim.
     at = NOW
     for n in range(1, max_claims + 1):
         check(claim(other_write, f"worker-{n}", at) == 1,
@@ -726,8 +726,8 @@ def test_po_write_marker_and_expiring_claim() -> None:
         check(fail_at_cap(other_write, at) == 0,
               f"while claim {n} is live, the request cannot be failed at the cap")
         at += ttl
-    check(claim(other_write, "worker-5", at) == 0,
-          "after three takeovers the claim is NOT taken again, though it has expired")
+    check(claim(other_write, f"worker-{max_claims + 1}", at) == 0,
+          "after three claims the claim is NOT taken again, though it has expired")
     check(fail_at_cap(other_write, at) == 1,
           "instead the request is finished FAILED, fenced on the cap and the expiry")
     r = row(other_write)
@@ -810,13 +810,24 @@ def test_two_concurrent_requests_on_one_po_the_second_is_refused() -> None:
     uncommitted row, so both pass that check, and only `ux_po_writes_one_open_per_po`
     stands between them and two writes at once.
 
-    A REAL race, not two inserts in a row: transaction A inserts and holds its
-    transaction open; transaction B, on a second connection, inserts while A is
-    uncommitted. B must WAIT on A -- the uniqueness check blocks on A's row on SQL
-    Server, and on SQLite B waits for the database's write lock -- and, once A
-    commits, be refused with `IntegrityError` (what `review_app.data.approve` and
-    `request_write` catch), raised by THIS index. Asserting the wait is what makes
-    the test a race: run sequentially, B would fail at once and the check fails.
+    A REAL race, not two inserts in a row. Transaction A inserts and holds its
+    transaction open; transaction B, on a second connection ALREADY open, inserts
+    while A is uncommitted. The proof is an ORDER of moments, not a duration (code
+    review, 2026-12-07): B's insert started before A committed, and B was refused at
+    or after A's commit. A duration included B's login, which on a slow link could
+    outlast A's hold and let a sequential run pass.
+
+    What B waits on differs by engine. On SQL Server it is A's uncommitted key: the
+    uniqueness check blocks on it (READ_COMMITTED_SNAPSHOT changes reads, not this).
+    On SQLite it is the database-wide write lock, through the busy handler (5 s by
+    default -- so `hold` stays well under it, or B gets "database is locked"), which
+    says nothing about the index itself; the refusal that follows does. SQLite's
+    message names the column, not the index, so it cannot tell this filtered index
+    from a full one; `test_po_write_marker_and_expiring_claim` does, by reopening a
+    request after the first one finishes.
+
+    A dropped link in either transaction is RAISED, never recorded as a false check:
+    the harness re-runs a test only for a raised connection-class error (CLAUDE.md).
     """
     section("a race: two concurrent transactions open a request on one PO; the index refuses one")
     import threading
@@ -836,45 +847,57 @@ def test_two_concurrent_requests_on_one_po_the_second_is_refused() -> None:
                         "started_by": by, "claim_token": sc.new_id(), "claimed_at": NOW,
                         "claim_expires_at": NOW + dt.timedelta(minutes=30), "claim_count": 1}
 
-            a_inserted, a_result = threading.Event(), {}
+            a_inserted, a = threading.Event(), {}
 
             def transaction_a():
                 try:
                     with engine.begin() as conn:
                         conn.execute(po_writes.insert(), row("A <a@example.test>"))
                         a_inserted.set()
-                        time.sleep(hold)  # B runs its insert inside this window
-                    a_result["committed"] = True
-                except Exception as exc:  # noqa: BLE001 -- reported by the check below
-                    a_result["error"] = exc
+                        time.sleep(hold)  # B's insert starts inside this window
+                    a["committed_at"] = time.monotonic()
+                except Exception as exc:  # noqa: BLE001 -- re-raised in the test's thread
+                    a["error"] = exc
                     a_inserted.set()
 
+            # B's connection and transaction are open BEFORE the race, so its login is
+            # outside it: from here, B's only step is the insert.
+            b_conn = engine.connect()
+            b_tx = b_conn.begin()
             thread = threading.Thread(target=transaction_a)
-            thread.start()
-            a_inserted.wait(timeout=60)
-            started = time.monotonic()
-            refusal = other = None
+            refusal = None
             try:
-                with engine.begin() as conn:
-                    conn.execute(po_writes.insert(), row("B <b@example.test>"))
-            except IntegrityError as exc:
-                refusal = exc
-            except Exception as exc:  # noqa: BLE001 -- the wrong error is the finding
-                other = exc
-            waited = time.monotonic() - started
-            thread.join(timeout=60)
+                thread.start()
+                if not a_inserted.wait(timeout=60):
+                    raise RuntimeError("transaction A never signalled its insert")
+                if "error" in a:
+                    raise a["error"]
+                b_started = time.monotonic()
+                try:
+                    b_conn.execute(po_writes.insert(), row("B <b@example.test>"))
+                    b_tx.commit()
+                except IntegrityError as exc:
+                    refusal = exc
+                b_ended = time.monotonic()
+            finally:
+                if b_tx.is_active:
+                    b_tx.rollback()
+                b_conn.close()
+                thread.join(timeout=60)
+            if thread.is_alive():
+                raise RuntimeError("transaction A did not finish within 60 s")
+            if "error" in a:
+                raise a["error"]  # a dropped link: raised, so the harness can re-run it
 
-            check(a_result.get("committed") is True, "transaction A commits its request",
-                  repr(a_result.get("error"))[:90] if "error" in a_result else "")
             message = str(refusal.orig) if refusal is not None else ""
             check(refusal is not None and ("ux_po_writes_one_open_per_po" in message
                                            or "po_writes.shipment_po_id" in message),
                   "transaction B is refused with IntegrityError, by the one-open-per-PO index",
-                  message.splitlines()[0][:110] if message
-                  else f"{type(other).__name__}: {other}"[:110] if other else "no error raised")
-            check(waited >= hold * 0.8,
-                  "and B WAITED on A before being refused: the two were concurrent, not one "
-                  "after the other", f"waited {waited:.2f}s of A's {hold}s")
+                  message.splitlines()[0][:110] if message else "no error raised")
+            check(b_started < a["committed_at"] <= b_ended + 0.05,
+                  "and it was a race: B's insert started BEFORE A committed, and B was "
+                  "refused only once A had", f"B started {a['committed_at'] - b_started:.2f}s "
+                  f"before A's commit; refused {b_ended - a['committed_at']:+.2f}s after it")
             with engine.connect() as conn:
                 open_rows = conn.execute(select(po_writes.c.started_by)
                                          .where(po_writes.c.shipment_po_id == po)
